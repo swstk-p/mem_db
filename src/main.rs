@@ -9,6 +9,8 @@ enum CommandTypes<'a>{
     SET{key: &'a str, val: String},
     DEL{key: &'a str},
     SAVE,
+    LOAD,
+    EXIT,
     NONE
 }
 
@@ -30,6 +32,10 @@ impl<'a> Command<'a> {
                     Command{command: CommandTypes::DEL{key: args.get(1).unwrap()}}
                 } else if arg.to_uppercase() == "SAVE" {
                     Command{command: CommandTypes::SAVE}
+                } else if arg.to_uppercase() == "LOAD" {
+                    Command{command: CommandTypes::LOAD}
+                } else if arg.to_uppercase() == "EXIT" {
+                    Command{command: CommandTypes::EXIT}
                 } else {
                     Command{command: CommandTypes::NONE}
                 }

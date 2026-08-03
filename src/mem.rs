@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, println, path::Path};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::Path, println, process::{exit, ExitCode}};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes};
 
@@ -32,11 +32,21 @@ impl Mem{
                     Err(err_msg) => Err(err_msg)
                 }
             },
-            CommandTypes::SAVE =>{
+            CommandTypes::SAVE => {
                 match self.exec_save_to_file(){
                     Ok(())=>Ok("Successfully serialized."),
                     Err(e)=> Err(e)
                 }
+            },
+            CommandTypes::LOAD => {
+                match self.exec_load_from_file(){
+                    Ok(()) => Ok("Successfully loaded from archive"),
+                    Err(e) => Err(e)
+                }
+            },
+            CommandTypes::EXIT => {
+                println!("Exiting...");
+                exit(0);
             }
         }
     }
@@ -83,7 +93,7 @@ impl Mem{
             return Err(String::from("Unable to create archive directory"))
         }
         // write to file; create if file doesn't exist
-        let mut file:File = match OpenOptions::new().write(true).truncate(true).create(true).open("archive/snapshot.json"){
+        let mut file:File = match OpenOptions::new().write(true).truncate(true).create(true).open(file_path){
             Ok(f)=> f,
             Err(e) => return Err(e.to_string())
         };
@@ -91,6 +101,24 @@ impl Mem{
             Ok(_i) => Ok(()),
             Err(e)=> Err(e.to_string())
         }
+    }
+
+    fn exec_load_from_file(&mut self)->Result<(), String>{
+        let file_path:&str = "archive/snapshot.json";
+        let mut file:File = match OpenOptions::new().read(true).open(file_path){
+            Ok(f) => f,
+            Err(e) => return Err(e.to_string())
+        };
+        let mut serialized_mem:String = String::new();
+        match file.read_to_string(&mut serialized_mem) {
+            Ok(_u) => (),
+            Err(e) => return Err(e.to_string())
+        };
+        self.map = match serde_json::from_str(&serialized_mem){
+            Ok(v) => v,
+            Err(e) => return Err(e.to_string())
+        };
+        Ok(())
     }
 
     fn key_exists(&self, key:&str)->bool{
