@@ -1,15 +1,24 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::Path, println, process::exit};
+use std::{collections::HashMap, fs::File, io::{Read, Write}, println, process::exit};
 use serde::{Serialize, Deserialize};
-use crate::{Command, CommandTypes};
+use crate::{Command, CommandTypes, file_handler::FileHandler};
 
 #[derive(Serialize, Deserialize)]
-pub struct Mem{
-    map: HashMap<String, String>
+pub struct Mem<'a>{
+    map: HashMap<String, String>,
+    #[serde(skip_serializing, skip_deserializing)]
+    read_fh: FileHandler <'a>,
+    #[serde(skip_serializing, skip_deserializing)]
+    write_fh: FileHandler <'a>
 }
 
-impl Mem{
-    pub fn new()->Mem{
-        Mem{map:HashMap::new()}
+impl<'a> Mem<'a>{
+    pub fn new()->Mem<'a>{
+        let file_path:&str = "archive/snapshot.json";
+        Mem{
+            map:HashMap::new(),
+            read_fh: FileHandler::new(file_path, false, true, false, false),
+            write_fh: FileHandler::new(file_path, true, false, true, true)
+        }
     }
 
     // Returns Ok(&str) intended for print for now
@@ -74,7 +83,6 @@ impl Mem{
     }
 
     fn exec_save_to_file(&self)->Result<(), String>{
-        let file_path:&str = "archive/snapshot.json";
         let serialzed_mem:String;
         // serialize and store in string
         match serde_json::to_string(&self.map){
@@ -83,20 +91,10 @@ impl Mem{
             },
             Err(err)=> return Err(err.to_string())
         }
-        //create directories if don't exist - first create a path obj, then directories from the path
-        if let Some(p) = Path::new(file_path).parent(){
-            match fs::create_dir_all(p) {
-                Ok(()) => (),
-                Err(e) => return Err(e.to_string())
-            }
-        } else {
-            return Err(String::from("Unable to create archive directory"))
-        }
-        // write to file; create if file doesn't exist
-        let mut file:File = match OpenOptions::new().write(true).truncate(true).create(true).open(file_path){
+       let mut file:File = match self.write_fh.get_handle() {
             Ok(f)=> f,
-            Err(e) => return Err(e.to_string())
-        };
+            Err(e) => return Err(e)
+       };
         match file.write(&serialzed_mem.as_bytes()) {
             Ok(_i) => Ok(()),
             Err(e)=> Err(e.to_string())
@@ -104,8 +102,7 @@ impl Mem{
     }
 
     fn exec_load_from_file(&mut self)->Result<(), String>{
-        let file_path:&str = "archive/snapshot.json";
-        let mut file:File = match OpenOptions::new().read(true).open(file_path){
+        let mut file:File = match self.read_fh.get_handle(){
             Ok(f) => f,
             Err(e) => return Err(e.to_string())
         };

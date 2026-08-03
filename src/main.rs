@@ -2,6 +2,7 @@ use std::{io::stdin, eprintln, println};
 
 mod mem;
 mod command;
+mod file_handler;
 
 use mem::{Mem};
 use command::{Command, CommandTypes};
