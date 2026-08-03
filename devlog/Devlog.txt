@@ -1,5 +1,0 @@
-3rd Aug, 2026
-
-1st log. Have a command parser. Have a separate module for memory, accepts commands and executes them on HashMap. 
-Implemented json serialization using Serde's derive and saved to file for basic persistence on SAVE. has a 
-separate file_handler module. Program only loops for user input and parses and executes commands atp. 
