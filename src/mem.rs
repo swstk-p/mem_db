@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::Path, println, process::{exit, ExitCode}};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{Read, Write}, path::Path, println, process::exit};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes};
 
