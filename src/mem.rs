@@ -1,4 +1,4 @@
-use std::{collections::HashMap, println};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, println, path::Path};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes};
 
@@ -64,12 +64,32 @@ impl Mem{
     }
 
     fn exec_save_to_file(&self)->Result<(), String>{
+        let file_path:&str = "archive/snapshot.json";
+        let serialzed_mem:String;
+        // serialize and store in string
         match serde_json::to_string(&self.map){
             Ok(msg)=> {
-                println!("{msg}");
-                Ok(())
+                serialzed_mem = msg;
             },
-            Err(err)=> Err(err.to_string())
+            Err(err)=> return Err(err.to_string())
+        }
+        //create directories if don't exist - first create a path obj, then directories from the path
+        if let Some(p) = Path::new(file_path).parent(){
+            match fs::create_dir_all(p) {
+                Ok(()) => (),
+                Err(e) => return Err(e.to_string())
+            }
+        } else {
+            return Err(String::from("Unable to create archive directory"))
+        }
+        // write to file; create if file doesn't exist
+        let mut file:File = match OpenOptions::new().write(true).truncate(true).create(true).open("archive/snapshot.json"){
+            Ok(f)=> f,
+            Err(e) => return Err(e.to_string())
+        };
+        match file.write(&serialzed_mem.as_bytes()) {
+            Ok(_i) => Ok(()),
+            Err(e)=> Err(e.to_string())
         }
     }
 

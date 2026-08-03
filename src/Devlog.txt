@@ -1,5 +1,6 @@
 3rd Aug, 2026
 
 1st log. Have a command parser, need to separate into its own module. Have a separate module for memory, accepts
-commands and executes them on HashMap. Implemented json serialization using Serde's derive, need to save to file 
-for basic persistence. Program only loops for user input and parses and executes commands atp.
+commands and executes them on HashMap. Implemented json serialization using Serde's derive and saved to file 
+for basic persistence on SAVE, need a separate file_handler module. Program only loops for user input and parses 
+and executes commands atp. Also need to setup an .env file to control write_files and other stuff later.
