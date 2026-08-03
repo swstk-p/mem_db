@@ -1,23 +1,29 @@
-use std::{collections::HashMap, fs::File, io::{Read, Write}, println, process::exit};
+use std::{collections::HashMap, fs::File, io::{Read, Write}, println, process::exit, env};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes, file_handler::FileHandler};
 
 #[derive(Serialize, Deserialize)]
-pub struct Mem<'a>{
+pub struct Mem{
     map: HashMap<String, String>,
     #[serde(skip_serializing, skip_deserializing)]
-    read_fh: FileHandler <'a>,
+    read_fh: FileHandler,
     #[serde(skip_serializing, skip_deserializing)]
-    write_fh: FileHandler <'a>
+    write_fh: FileHandler
 }
 
-impl<'a> Mem<'a>{
-    pub fn new()->Mem<'a>{
-        let file_path:&str = "archive/snapshot.json";
+impl Mem{
+    pub fn new()->Mem{
+        match dotenvy::dotenv(){
+            Ok(_p) => (),
+            Err(_e) => {
+                ()
+            }
+        };
+        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
         Mem{
             map:HashMap::new(),
-            read_fh: FileHandler::new(file_path, false, true, false, false),
-            write_fh: FileHandler::new(file_path, true, false, true, true)
+            read_fh: FileHandler::new(&file_path, false, true, false, false),
+            write_fh: FileHandler::new(&file_path, true, false, true, true)
         }
     }
 

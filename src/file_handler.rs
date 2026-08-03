@@ -1,17 +1,17 @@
 use std::{fs::{self, File, OpenOptions}, path::Path, println};
 
 #[derive(Default)]
-pub struct FileHandler<'a>{
+pub struct FileHandler{
     read:bool,
     write:bool,
     truncate:bool,
     create:bool,
-    path:&'a str
+    path:String
 }
 
-impl <'a> FileHandler<'a>{
-    pub fn new(path:&'a str, write:bool, read:bool, truncate:bool, create:bool) -> FileHandler<'a>{
-        FileHandler { read, write, truncate, create, path }
+impl FileHandler{
+    pub fn new(path:&str, write:bool, read:bool, truncate:bool, create:bool) -> FileHandler{
+        FileHandler { read, write, truncate, create, path: String::from(path) }
     }
 
     pub fn get_handle(&self) -> Result<File, String>{
@@ -21,7 +21,7 @@ impl <'a> FileHandler<'a>{
             Err(e) => return Err(e)
         };
         //return file handler
-        match OpenOptions::new().write(self.write).read(self.read).truncate(self.truncate).create(self.create).open(self.path){
+        match OpenOptions::new().write(self.write).read(self.read).truncate(self.truncate).create(self.create).open(&self.path){
             Ok(f) => Ok(f),
             Err(e) => Err(e.to_string())
         }
@@ -29,7 +29,7 @@ impl <'a> FileHandler<'a>{
 
     fn create_directories(&self) -> Result<(), String>{
         //create path obj and directories from that
-        if let Some(p) = Path::new(self.path).parent(){
+        if let Some(p) = Path::new(&self.path).parent(){
             match fs::create_dir_all(p){
                 Ok(()) => Ok(()),
                 Err(e) => return Err(e.to_string())
