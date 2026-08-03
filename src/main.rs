@@ -8,6 +8,7 @@ enum CommandTypes<'a>{
     GET{key: &'a str},
     SET{key: &'a str, val: String},
     DEL{key: &'a str},
+    SAVE,
     NONE
 }
 
@@ -27,6 +28,8 @@ impl<'a> Command<'a> {
                     Command{command: CommandTypes::SET{key: args.get(1).unwrap(), val: String::from(args[2..].join(" "))}}
                 } else if arg.to_uppercase() == "DEL" && args.len() >= 2 {
                     Command{command: CommandTypes::DEL{key: args.get(1).unwrap()}}
+                } else if arg.to_uppercase() == "SAVE" {
+                    Command{command: CommandTypes::SAVE}
                 } else {
                     Command{command: CommandTypes::NONE}
                 }

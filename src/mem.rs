@@ -1,5 +1,8 @@
-use std::{collections::HashMap};
+use std::{collections::HashMap, println};
+use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes};
+
+#[derive(Serialize, Deserialize)]
 pub struct Mem{
     map: HashMap<String, String>
 }
@@ -28,6 +31,12 @@ impl Mem{
                     Ok(()) => Ok("Deleted key successfully"),
                     Err(err_msg) => Err(err_msg)
                 }
+            },
+            CommandTypes::SAVE =>{
+                match self.exec_save_to_file(){
+                    Ok(())=>Ok("Successfully serialized."),
+                    Err(e)=> Err(e)
+                }
             }
         }
     }
@@ -51,6 +60,16 @@ impl Mem{
             Ok(())
         } else {
             Err(String::from("Key doesn't exist"))
+        }
+    }
+
+    fn exec_save_to_file(&self)->Result<(), String>{
+        match serde_json::to_string(&self.map){
+            Ok(msg)=> {
+                println!("{msg}");
+                Ok(())
+            },
+            Err(err)=> Err(err.to_string())
         }
     }
 
