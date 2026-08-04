@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, eprint, fs::File, io::{Read, Write}, println, process::exit};
+use std::{collections::HashMap, env, eprintln, fs::File, io::{Read, Write}, println, process::exit};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes, file_handler::FileHandler};
 
@@ -27,7 +27,7 @@ impl Mem{
         };
         match mem.exec_load_from_file(){
             Ok(()) => println!("Archive data loaded."),
-            Err(_e) => eprintln!("Unable to load from archive.")
+            Err(e) => eprintln!("Unable to load from archive due to error: {e}")
         };
         mem
     }
@@ -54,7 +54,7 @@ impl Mem{
             },
             CommandTypes::SAVE => {
                 match self.exec_save_to_file(){
-                    Ok(())=>Ok("Successfully serialized."),
+                    Ok(())=>Ok("Successfully serialized and saved."),
                     Err(e)=> Err(e)
                 }
             },
@@ -65,6 +65,14 @@ impl Mem{
                 }
             },
             CommandTypes::EXIT => {
+                match self.exec_save_to_file(){
+                    Ok(()) => {
+                        println!("Successfully saved to archive.");
+                    },
+                    Err(e) => {
+                        eprintln!("Unable to save to archive due to error: {e}")
+                    }
+                };
                 println!("Exiting...");
                 exit(0);
             }
