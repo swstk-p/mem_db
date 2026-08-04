@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs::File, io::{Read, Write}, println, process::exit, env};
+use std::{collections::HashMap, env, eprint, fs::File, io::{Read, Write}, println, process::exit};
 use serde::{Serialize, Deserialize};
 use crate::{Command, CommandTypes, file_handler::FileHandler};
 
@@ -20,11 +20,16 @@ impl Mem{
             }
         };
         let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-        Mem{
+        let mut mem:Mem = Mem{
             map:HashMap::new(),
             read_fh: FileHandler::new(&file_path, false, true, false, false),
             write_fh: FileHandler::new(&file_path, true, false, true, true)
-        }
+        };
+        match mem.exec_load_from_file(){
+            Ok(()) => println!("Archive data loaded."),
+            Err(_e) => eprintln!("Unable to load from archive.")
+        };
+        mem
     }
 
     // Returns Ok(&str) intended for print for now
