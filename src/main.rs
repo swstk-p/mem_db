@@ -8,40 +8,36 @@ mod file_handler;
 use mem::{Mem};
 use command::{Command, CommandTypes};
 
+enum IO{
+    Input(String),
+    CtrlC
+}
+
 fn main() {
     let mut db:Mem = Mem::new();
 
-    // init to listen for ctrl+c
-    match ctrlc_tiny::init_ctrlc(){
-        Ok(()) => (),
-        Err(_e) => (),
-    };
+    // create transmitters, receiver for message passing channel
+    let (tx, rx) = mpsc::channel::<IO>();
+    let tx1 = tx.clone();
 
-    // create transmitter, receiver for message passing channel
-    let (tx, rx) = mpsc::channel::<String>();
+    // set ctrlc handler that uses one transmitter
+    setup_ctrl_c_handler(tx1);
 
-    // create thread which uses the message passing trasmitter
+    // create thread which uses another trasmitter
     create_input_io_thread(tx);
 
     loop{
-        // terminates program if ctrl+c detected
-        if ctrlc_tiny::is_ctrlc_received(){
-            handle_ctrlc(&mut db);
-        }
-        // if received input string from thread channel
-        match rx.try_recv(){
-            Ok(a) => {
-                build_and_exec_command(&mut db, a);
-            },
-            Err(_e) => {
-                // if no input received, does nothing
-                ()
-            }
+        match rx.recv() {
+            // if command input is received
+            Ok(IO::Input(input)) => build_and_exec_command(&mut db, input),
+                // if ctrlc is received 
+            Ok(IO::CtrlC) => terminate_with_exit_cmd(&mut db),
+            Err(e) => eprintln!("Recv error: {e}")
         };
     }
 }
 
-fn handle_ctrlc(db: &mut Mem) -> () {
+fn terminate_with_exit_cmd(db: &mut Mem) -> () {
     println!("\nExiting on Ctrl+C...");
     let cmd:Command = Command::new(&["EXIT"]);
     match &mut db.exec(cmd){
@@ -51,7 +47,7 @@ fn handle_ctrlc(db: &mut Mem) -> () {
     ()
 }
 
-fn create_input_io_thread(tx:Sender<String>){
+fn create_input_io_thread(tx:Sender<IO>){
     thread::spawn(move || {
         loop{
             // performs blocking IO and sends input to main thread via thread channel
@@ -60,7 +56,7 @@ fn create_input_io_thread(tx:Sender<String>){
                 Ok(_i) => (),
                 Err(_) => continue
             };
-            match tx.send(input){
+            match tx.send(IO::Input(input)){
                     Ok(a) => a,
                     Err(e) => eprintln!("Unable to read input command due to error: {e}.")
                 };
@@ -78,4 +74,15 @@ fn build_and_exec_command(db: &mut Mem, input:String){
         Ok(msg) => {println!("{msg}")},
         Err(err_msg) => {eprintln!("Error: {err_msg}")}
     }
+}
+
+fn setup_ctrl_c_handler(tx:Sender<IO>){
+     match ctrlc::set_handler(move|| {
+        if let Err(e) = tx.send(IO::CtrlC){
+            eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
+        }
+    }) {
+        Ok(_b) => (),
+        Err(e) => eprintln!("Unable to listen to CTRL+C due to error: {e}.\t Use EXIT command to terminate.")
+    };
 }
