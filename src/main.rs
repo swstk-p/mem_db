@@ -1,9 +1,11 @@
 use std::{io::stdin, eprintln, println, thread};
 use std::sync::mpsc::{self, Sender};
+use tokio::task;
 
 mod mem;
 mod command;
 mod file_handler;
+mod file_op;
 
 use mem::{Mem};
 use command::{Command, CommandTypes};
@@ -13,28 +15,34 @@ enum IO{
     CtrlC
 }
 
-fn main() {
-    let mut db:Mem = Mem::new();
+#[tokio::main(flavor="current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>>{
+    let mem_ins:Mem = Mem::new();// await this
 
-    // create transmitters, receiver for message passing channel
+     // create transmitters, receiver for message passing channel
     let (tx, rx) = mpsc::channel::<IO>();
     let tx1 = tx.clone();
 
     // set ctrlc handler that uses one transmitter
-    setup_ctrl_c_handler(tx1);
+    setup_ctrl_c_handler(tx1); // await this
 
-    // create thread which uses another trasmitter
-    create_input_io_thread(tx);
+    task::spawn(async move{
+        let mut db:Mem = mem_ins;
 
-    loop{
-        match rx.recv() {
-            // if command input is received
-            Ok(IO::Input(input)) => build_and_exec_command(&mut db, input),
-                // if ctrlc is received 
-            Ok(IO::CtrlC) => terminate_with_exit_cmd(&mut db),
-            Err(e) => eprintln!("Recv error: {e}")
-        };
-    }
+        // create thread which uses another trasmitter
+        create_input_io_thread(tx); // await this
+
+        loop{
+            match rx.recv() {
+                // if command input is received
+                Ok(IO::Input(input)) => build_and_exec_command(&mut db, input),
+                    // if ctrlc is received 
+                Ok(IO::CtrlC) => terminate_with_exit_cmd(&mut db),
+                Err(e) => eprintln!("Recv error: {e}")
+            };
+        }
+    });
+    Ok(())
 }
 
 fn terminate_with_exit_cmd(db: &mut Mem) -> () {

@@ -1,4 +1,6 @@
-use std::{fs::{self, File, OpenOptions}, path::Path, println};
+// use std::{fs::{self, File, OpenOptions}, path::Path, println};
+use std::{path::Path};
+use tokio::{fs::{self, OpenOptions, File}};
 
 #[derive(Default)]
 pub struct FileHandler{
@@ -14,28 +16,32 @@ impl FileHandler{
         FileHandler { read, write, truncate, create, path: String::from(path) }
     }
 
-    pub fn get_handle(&self) -> Result<File, String>{
-        //create directories
-        match self.create_directories(){
-            Ok(()) => (),
-            Err(e) => return Err(e)
-        };
-        //return file handler
-        match OpenOptions::new().write(self.write).read(self.read).truncate(self.truncate).create(self.create).open(&self.path){
-            Ok(f) => Ok(f),
-            Err(e) => Err(e.to_string())
+    pub fn get_handle(&self) ->  impl Future<Output = Result<File, String>>{
+        async{
+            //create directories
+            match self.create_directories().await{
+                Ok(()) => (),
+                Err(e) => return Err(e)
+            };
+            //return file handler
+            match OpenOptions::new().write(self.write).read(self.read).truncate(self.truncate).create(self.create).open(&self.path).await {
+                Ok(f) => Ok(f),
+                Err(e) => Err(e.to_string())
+            }
         }
     }
 
-    fn create_directories(&self) -> Result<(), String>{
-        //create path obj and directories from that
-        if let Some(p) = Path::new(&self.path).parent(){
-            match fs::create_dir_all(p){
-                Ok(()) => Ok(()),
-                Err(e) => return Err(e.to_string())
+    fn create_directories(&self) -> impl Future<Output = Result<(), String>>{
+        async{
+            //create path obj and directories from that
+            if let Some(p) = Path::new(&self.path).parent(){
+                match fs::create_dir_all(p).await{
+                    Ok(()) => Ok(()),
+                    Err(e) => return Err(e.to_string())
+                }
+            } else {
+                Err(String::from("Unable to find specified path."))
             }
-        } else {
-            return Err(String::from("Unable to find specified path."))
         }
     }
 }

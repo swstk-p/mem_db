@@ -1,6 +1,7 @@
-use std::{collections::HashMap, env, eprintln, fs::File, io::{Read, Write}, println, process::exit};
+use std::{collections::HashMap, env, eprintln, io::{Read, Write}, println, process::exit};
 use serde::{Serialize, Deserialize};
-use crate::{Command, CommandTypes, file_handler::FileHandler};
+use tokio::{fs::File, io::AsyncReadExt, task};
+use crate::{Command, CommandTypes, file_handler::FileHandler, file_op::{write_file}};
 
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
@@ -12,7 +13,7 @@ pub struct Mem{
 }
 
 impl Mem{
-    pub fn new()->Mem{
+    pub async fn new()->Mem{
         match dotenvy::dotenv(){
             Ok(_p) => (),
             Err(_e) => {
@@ -101,7 +102,7 @@ impl Mem{
         }
     }
 
-    fn exec_save_to_file(&self)->Result<(), String>{
+    fn exec_save_to_file(&self)->impl Future<Output=Result<(), String>>{
         let serialzed_mem:String;
         // serialize and store in string
         match serde_json::to_string(&self.map){
@@ -109,27 +110,33 @@ impl Mem{
                 serialzed_mem = msg;
             },
             Err(err)=> return Err(err.to_string())
-        }
-       let mut file:File = match self.write_fh.get_handle() {
-            Ok(f)=> f,
-            Err(e) => return Err(e)
-       };
-        match file.write(&serialzed_mem.as_bytes()) {
-            Ok(_i) => Ok(()),
-            Err(e)=> Err(e.to_string())
+        };
+        async {
+            let mut file:File = match self.write_fh.get_handle().await {
+                Ok(f)=> f,
+                Err(e) => return Err(e)
+            };
+            match write_file(file, &serialzed_mem.as_bytes()).await{
+                Ok(_) => Ok(()),
+                Err(e) => Err(e)
+            }
         }
     }
 
-    fn exec_load_from_file(&mut self)->Result<(), String>{
-        let mut file:File = match self.read_fh.get_handle(){
-            Ok(f) => f,
-            Err(e) => return Err(e.to_string())
-        };
-        let mut serialized_mem:String = String::new();
-        match file.read_to_string(&mut serialized_mem) {
+    async fn exec_load_from_file(&mut self)->Result<(), String>{
+        async{
+            let mut file:File = match self.read_fh.get_handle().await{
+                Ok(f) => f,
+                Err(e) => return Err(e.to_string())
+            };
+
+            let mut serialized_mem:String = String::new();
+
+            match file.read_to_string(mut serialized_mem) {
             Ok(_u) => (),
             Err(e) => return Err(e.to_string())
         };
+        }
         self.map = match serde_json::from_str(&serialized_mem){
             Ok(v) => v,
             Err(e) => return Err(e.to_string())
@@ -140,4 +147,6 @@ impl Mem{
     fn key_exists(&self, key:&str)->bool{
         self.map.contains_key(key)
     }
+
+    fn archive_snapshot()
 }
