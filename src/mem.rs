@@ -1,7 +1,7 @@
-use std::{collections::HashMap, env, eprintln, io::{Read, Write}, println, process::exit};
+use std::{collections::HashMap, env, eprintln, println, process::exit};
 use serde::{Serialize, Deserialize};
-use tokio::{fs::File, io::AsyncReadExt, task};
-use crate::{Command, CommandTypes, file_handler::FileHandler, file_op::{write_file}};
+use tokio::{fs::File};
+use crate::{Command, CommandTypes, file_handler::FileHandler, file_op::{write_file, read_file}};
 
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
@@ -13,69 +13,73 @@ pub struct Mem{
 }
 
 impl Mem{
-    pub async fn new()->Mem{
+    pub fn new()->impl Future<Output = Mem>{
         match dotenvy::dotenv(){
             Ok(_p) => (),
             Err(_e) => {
                 ()
             }
         };
-        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-        let mut mem:Mem = Mem{
+        async {
+            let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
+            let mut mem:Mem = Mem{
             map:HashMap::new(),
             read_fh: FileHandler::new(&file_path, false, true, false, false),
             write_fh: FileHandler::new(&file_path, true, false, true, true)
-        };
-        match mem.exec_load_from_file(){
-            Ok(()) => println!("Archive data loaded."),
-            Err(e) => eprintln!("Unable to load from archive due to error: {e}")
-        };
-        mem
+            };
+            match mem.exec_load_from_file().await{
+                Ok(()) => println!("Archive data loaded."),
+                Err(e) => eprintln!("Unable to load from archive due to error: {e}")
+            };
+            mem
+        }
     }
 
     // Returns Ok(&str) intended for print for now
-    pub fn exec(&mut self, cmd:Command)->Result<&str, String>{
-        // matches command type to determine execution
-        match cmd.command {
-            CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
-            CommandTypes::GET{key} => {
-                self.exec_get(key)
-            },
-            CommandTypes::SET{key, val} => {
-                match self.exec_set(key, val){
-                    Ok(()) => Ok("Set key successfully"),
-                    Err(err_msg) => Err(err_msg)
-                }
-            },
-            CommandTypes::DEL{key} => {
-                match self.exec_del(key){
-                    Ok(()) => Ok("Deleted key successfully"),
-                    Err(err_msg) => Err(err_msg)
-                }
-            },
-            CommandTypes::SAVE => {
-                match self.exec_save_to_file(){
-                    Ok(())=>Ok("Successfully serialized and saved."),
-                    Err(e)=> Err(e)
-                }
-            },
-            CommandTypes::LOAD => {
-                match self.exec_load_from_file(){
-                    Ok(()) => Ok("Successfully loaded from archive"),
-                    Err(e) => Err(e)
-                }
-            },
-            CommandTypes::EXIT => {
-                match self.exec_save_to_file(){
-                    Ok(()) => {
-                        println!("Successfully saved to archive.");
-                    },
-                    Err(e) => {
-                        eprintln!("Unable to save to archive due to error: {e}")
+    pub fn exec(&mut self, cmd:Command)->impl Future<Output = Result<&str, String>>{
+        async{
+            // matches command type to determine execution
+            match cmd.command {
+                CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
+                CommandTypes::GET{key} => {
+                    self.exec_get(key)
+                },
+                CommandTypes::SET{key, val} => {
+                    match self.exec_set(key, val){
+                        Ok(()) => Ok("Set key successfully"),
+                        Err(err_msg) => Err(err_msg)
                     }
-                };
-                println!("Exiting...");
-                exit(0);
+                },
+                CommandTypes::DEL{key} => {
+                    match self.exec_del(key){
+                        Ok(()) => Ok("Deleted key successfully"),
+                        Err(err_msg) => Err(err_msg)
+                    }
+                },
+                CommandTypes::SAVE => {
+                    match self.exec_save_to_file().await{
+                        Ok(())=>Ok("Successfully serialized and saved."),
+                        Err(e)=> Err(e)
+                    }
+                },
+                CommandTypes::LOAD => {
+                    match self.exec_load_from_file().await{
+                        Ok(()) => Ok("Successfully loaded from archive"),
+                        Err(e) => Err(e)
+                    }
+                },
+                CommandTypes::EXIT => {
+                    match self.exec_save_to_file().await{
+                        Ok(()) => {
+                            println!("Successfully saved to archive.");
+                        },
+                        Err(e) => {
+                            eprintln!("Unable to save to archive due to error: {e}")
+                        }
+                    };
+                    println!("Exiting...");
+                    exit(0);
+                }
             }
         }
     }
@@ -103,50 +107,49 @@ impl Mem{
     }
 
     fn exec_save_to_file(&self)->impl Future<Output=Result<(), String>>{
-        let serialzed_mem:String;
-        // serialize and store in string
-        match serde_json::to_string(&self.map){
-            Ok(msg)=> {
-                serialzed_mem = msg;
-            },
-            Err(err)=> return Err(err.to_string())
-        };
         async {
-            let mut file:File = match self.write_fh.get_handle().await {
+            let serialzed_mem:String;
+            // serialize and store in string
+            match serde_json::to_string(&self.map){
+                Ok(msg)=> {
+                    serialzed_mem = msg;
+                },
+                Err(err)=> return Err(err.to_string())
+            };
+            let file:File = match self.write_fh.get_handle().await {
                 Ok(f)=> f,
                 Err(e) => return Err(e)
             };
-            match write_file(file, &serialzed_mem.as_bytes()).await{
+            match write_file(file, serialzed_mem).await{
                 Ok(_) => Ok(()),
-                Err(e) => Err(e)
+                Err(e) => return Err(e)
             }
         }
     }
 
-    async fn exec_load_from_file(&mut self)->Result<(), String>{
+    fn exec_load_from_file(&mut self)-> impl Future<Output = Result<(), String>>{
         async{
-            let mut file:File = match self.read_fh.get_handle().await{
+            let file:File = match self.read_fh.get_handle().await{
                 Ok(f) => f,
                 Err(e) => return Err(e.to_string())
             };
 
-            let mut serialized_mem:String = String::new();
+            let serialized_mem:String = match read_file(file).await {
+                Ok(c) => c,
+                Err(e) => return Err(e)
+            };
 
-            match file.read_to_string(mut serialized_mem) {
-            Ok(_u) => (),
-            Err(e) => return Err(e.to_string())
-        };
-        }
-        self.map = match serde_json::from_str(&serialized_mem){
+            self.map = match serde_json::from_str(&serialized_mem){
             Ok(v) => v,
             Err(e) => return Err(e.to_string())
-        };
-        Ok(())
+            };
+            Ok(())
+        }
     }
-
+       
     fn key_exists(&self, key:&str)->bool{
         self.map.contains_key(key)
     }
 
-    fn archive_snapshot()
+    // fn archive_snapshot()
 }

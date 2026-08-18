@@ -1,6 +1,6 @@
 use std::{io::stdin, eprintln, println, thread};
-use std::sync::mpsc::{self, Sender};
-use tokio::task;
+// use std::sync::mpsc::{self, Sender};
+use tokio::{task, sync::mpsc::{self, UnboundedSender}};
 
 mod mem;
 mod command;
@@ -17,45 +17,50 @@ enum IO{
 
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>>{
-    let mem_ins:Mem = Mem::new();// await this
+    let mut db:Mem = Mem::new().await;// await this
 
      // create transmitters, receiver for message passing channel
-    let (tx, rx) = mpsc::channel::<IO>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<IO>();
     let tx1 = tx.clone();
 
     // set ctrlc handler that uses one transmitter
-    setup_ctrl_c_handler(tx1); // await this
+    setup_ctrl_c_handler(tx1);
 
-    task::spawn(async move{
-        let mut db:Mem = mem_ins;
+    // create thread which uses another trasmitter
+    create_input_io_thread(tx);
 
-        // create thread which uses another trasmitter
-        create_input_io_thread(tx); // await this
-
+    let recv_task = task::spawn(async move{
         loop{
-            match rx.recv() {
-                // if command input is received
-                Ok(IO::Input(input)) => build_and_exec_command(&mut db, input),
-                    // if ctrlc is received 
-                Ok(IO::CtrlC) => terminate_with_exit_cmd(&mut db),
-                Err(e) => eprintln!("Recv error: {e}")
-            };
-        }
+        match rx.recv().await {
+            // if command input is received
+            Some(IO::Input(input)) => build_and_exec_command(&mut db, input).await,
+                // if ctrlc is received 
+            Some(IO::CtrlC) => terminate_with_exit_cmd(&mut db).await,
+            None => eprintln!("Recv error")
+        };
+    }
     });
+
+    match recv_task.await{
+        Ok(_a) => return Ok(()),
+        Err(_e) => eprintln!("Exiting the program due to error")
+    };
     Ok(())
 }
 
-fn terminate_with_exit_cmd(db: &mut Mem) -> () {
-    println!("\nExiting on Ctrl+C...");
-    let cmd:Command = Command::new(&["EXIT"]);
-    match &mut db.exec(cmd){
-        Ok(_msg) => (),
-        Err(_e) => ()
-    };
-    ()
+fn terminate_with_exit_cmd(db: &mut Mem) -> impl Future<Output=()> {
+    async{
+        println!("\nExiting on Ctrl+C...");
+        let cmd:Command = Command::new(&["EXIT"]);
+        match &mut db.exec(cmd).await{
+            Ok(_msg) => (),
+            Err(_e) => ()
+        };
+        ()
+    }
 }
 
-fn create_input_io_thread(tx:Sender<IO>){
+fn create_input_io_thread(tx:UnboundedSender<IO>){
     thread::spawn(move || {
         loop{
             // performs blocking IO and sends input to main thread via thread channel
@@ -72,19 +77,22 @@ fn create_input_io_thread(tx:Sender<IO>){
     });
 }
 
-fn build_and_exec_command(db: &mut Mem, input:String){
-    // waits for input and stores in Vec
-    let input_recv:String = input;
-    let args:Vec<&str> = input_recv.trim().split(" ").collect();
-    // builds and executes command
-    let cmd:Command = Command::new(&args);
-    match &mut db.exec(cmd) {
-        Ok(msg) => {println!("{msg}")},
-        Err(err_msg) => {eprintln!("Error: {err_msg}")}
+fn build_and_exec_command(db: &mut Mem, input:String) -> impl Future<Output=()>{
+    async{
+        // waits for input and stores in Vec
+        let input_recv:String = input;
+        let args:Vec<&str> = input_recv.trim().split(" ").collect();
+        // builds and executes command
+        let cmd:Command = Command::new(&args);
+        match &mut db.exec(cmd).await{
+            Ok(msg) => {println!("{msg}")},
+            Err(err_msg) => {eprintln!("Error: {err_msg}")}
+        };
+        ()
     }
 }
 
-fn setup_ctrl_c_handler(tx:Sender<IO>){
+fn setup_ctrl_c_handler(tx:UnboundedSender<IO>){
      match ctrlc::set_handler(move|| {
         if let Err(e) = tx.send(IO::CtrlC){
             eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
