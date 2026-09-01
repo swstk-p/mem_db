@@ -6,6 +6,7 @@ mod mem;
 mod command;
 mod file_handler;
 mod file_op;
+mod archive_io;
 
 use mem::{Mem};
 use command::{Command, CommandTypes};
@@ -16,37 +17,54 @@ enum IO{
 }
 
 #[tokio::main(flavor="current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>>{
-    let mut db:Mem = Mem::new().await;// await this
+async fn main(){
+    let mut db:Mem = Mem::new().await;
 
-     // create transmitters, receiver for message passing channel
+    // create transmistters, receiver for message passing channel
     let (tx, mut rx) = mpsc::unbounded_channel::<IO>();
     let tx1 = tx.clone();
 
-    // set ctrlc handler that uses one transmitter
+    // set ctrl+c handler
     setup_ctrl_c_handler(tx1);
 
-    // create thread which uses another trasmitter
+    // create stdin thread
     create_input_io_thread(tx);
 
-    let recv_task = task::spawn(async move{
-        loop{
-        match rx.recv().await {
-            // if command input is received
-            Some(IO::Input(input)) => build_and_exec_command(&mut db, input).await,
-                // if ctrlc is received 
-            Some(IO::CtrlC) => terminate_with_exit_cmd(&mut db).await,
-            None => eprintln!("Recv error")
-        };
-    }
-    });
-
-    match recv_task.await{
-        Ok(_a) => return Ok(()),
-        Err(_e) => eprintln!("Exiting the program due to error")
-    };
-    Ok(())
+    
 }
+
+// #[tokio::main(flavor="current_thread")]
+// async fn main(){
+    // let mut db:Mem = Mem::new().await;// await this
+
+    //  // create transmitters, receiver for message passing channel
+    // let (tx, mut rx) = mpsc::unbounded_channel::<IO>();
+    // let tx1 = tx.clone();
+
+    // // set ctrlc handler that uses one transmitter
+    // setup_ctrl_c_handler(tx1);
+
+    // // create thread which uses another trasmitter
+    // create_input_io_thread(tx);
+
+    // let recv_task = task::spawn(async move{
+    //     loop{
+    //     match rx.recv().await {
+    //         // if command input is received
+    //         Some(IO::Input(input)) => build_and_exec_command(&mut db, input).await,
+    //             // if ctrlc is received 
+    //         Some(IO::CtrlC) => terminate_with_exit_cmd(&mut db).await,
+    //         None => eprintln!("Recv error")
+    //     };
+    // }
+    // });
+
+    // match recv_task.await{
+    //     Ok(_a) => return Ok(()),
+    //     Err(_e) => eprintln!("Exiting the program due to error")
+    // };
+    // Ok(())
+// }
 
 fn terminate_with_exit_cmd(db: &mut Mem) -> impl Future<Output=()> {
     async{

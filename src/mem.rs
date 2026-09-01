@@ -1,38 +1,34 @@
 use std::{collections::HashMap, env, eprintln, println, process::exit};
 use serde::{Serialize, Deserialize};
 use tokio::{fs::File};
-use crate::{Command, CommandTypes, file_handler::FileHandler, file_op::{write_file, read_file}};
+use crate::{Command, CommandTypes, archive_io::{self, ArchiveIO}, file_handler::FileHandler, file_op::{read_file, write_file}};
 
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
     map: HashMap<String, String>,
     #[serde(skip_serializing, skip_deserializing)]
-    read_fh: FileHandler,
-    #[serde(skip_serializing, skip_deserializing)]
-    write_fh: FileHandler
+    arch_io : ArchiveIO
 }
 
 impl Mem{
-    pub fn new()->impl Future<Output = Mem>{
+    pub async fn new()-> Mem{
         match dotenvy::dotenv(){
             Ok(_p) => (),
             Err(_e) => {
                 ()
             }
         };
-        async {
-            let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-            let mut mem:Mem = Mem{
-            map:HashMap::new(),
-            read_fh: FileHandler::new(&file_path, false, true, false, false),
-            write_fh: FileHandler::new(&file_path, true, false, true, true)
-            };
-            match mem.exec_load_from_file().await{
-                Ok(()) => println!("Archive data loaded."),
-                Err(e) => eprintln!("Unable to load from archive due to error: {e}")
-            };
-            mem
-        }
+        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
+        let mut mem:Mem = Mem{
+        map:HashMap::new(),
+        read_fh: FileHandler::new(&file_path, false, true, false, false),
+        write_fh: FileHandler::new(&file_path, true, false, true, true)
+        };
+        match mem.exec_load_from_file().await{
+            Ok(()) => println!("Archive data loaded."),
+            Err(e) => eprintln!("Unable to load from archive due to error: {e}")
+        };
+        mem
     }
 
     // Returns Ok(&str) intended for print for now
