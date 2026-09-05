@@ -36,7 +36,11 @@ impl FileHandler{
             //create path obj and directories from that
             if let Some(p) = Path::new(&self.path).parent(){
                 match fs::create_dir_all(p).await{
-                    Ok(()) => Ok(()),
+                    Ok(()) => (),
+                    Err(e) => return Err(e.to_string())
+                };
+                match OpenOptions::new().write(true).create(true).open(&self.path).await{
+                    Ok(_f) => Ok(()),
                     Err(e) => return Err(e.to_string())
                 }
             } else {

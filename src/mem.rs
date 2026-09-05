@@ -1,38 +1,28 @@
-use std::{collections::HashMap, env, eprintln, println, process::exit};
+use std::{collections::HashMap, eprintln};
 use serde::{Serialize, Deserialize};
-use tokio::{fs::File};
-use crate::{Command, CommandTypes, archive_io::{self, ArchiveIO}, file_handler::FileHandler, file_op::{read_file, write_file}};
+use tokio::{sync::mpsc::UnboundedSender};
+use crate::{Command, CommandTypes, IO};
 
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
     map: HashMap<String, String>,
-    #[serde(skip_serializing, skip_deserializing)]
-    arch_io : ArchiveIO
 }
 
 impl Mem{
-    pub async fn new()-> Mem{
+    pub async fn new(tx: &UnboundedSender<IO>)-> Mem{
         match dotenvy::dotenv(){
             Ok(_p) => (),
             Err(_e) => {
                 ()
             }
         };
-        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-        let mut mem:Mem = Mem{
-        map:HashMap::new(),
-        read_fh: FileHandler::new(&file_path, false, true, false, false),
-        write_fh: FileHandler::new(&file_path, true, false, true, true)
-        };
-        match mem.exec_load_from_file().await{
-            Ok(()) => println!("Archive data loaded."),
-            Err(e) => eprintln!("Unable to load from archive due to error: {e}")
-        };
+        let mem:Mem = Mem{map:HashMap::new()};
+        mem.req_arch_load(&tx);
         mem
     }
 
     // Returns Ok(&str) intended for print for now
-    pub fn exec(&mut self, cmd:Command)->impl Future<Output = Result<&str, String>>{
+    pub fn exec(&mut self, cmd:Command, tx: &UnboundedSender<IO>)->impl Future<Output = Result<&str, String>>{
         async{
             // matches command type to determine execution
             match cmd.command {
@@ -53,28 +43,20 @@ impl Mem{
                     }
                 },
                 CommandTypes::SAVE => {
-                    match self.exec_save_to_file().await{
-                        Ok(())=>Ok("Successfully serialized and saved."),
-                        Err(e)=> Err(e)
-                    }
+                    self.req_arch_write(tx);
+                    Ok("Requested snapshot write")
                 },
                 CommandTypes::LOAD => {
-                    match self.exec_load_from_file().await{
-                        Ok(()) => Ok("Successfully loaded from archive"),
-                        Err(e) => Err(e)
-                    }
+                    self.req_arch_load(tx);
+                    Ok("Requested load from snapshot")
                 },
                 CommandTypes::EXIT => {
-                    match self.exec_save_to_file().await{
-                        Ok(()) => {
-                            println!("Successfully saved to archive.");
-                        },
-                        Err(e) => {
-                            eprintln!("Unable to save to archive due to error: {e}")
-                        }
-                    };
-                    println!("Exiting...");
-                    exit(0);
+                    if let Err(e) = tx.send(IO::Shutdown){
+                        Err(format!("Unable to request exit due to error: {e}"))
+                    }
+                    else{
+                        Ok("Requesting Shutdown")
+                    }
                 }
             }
         }
@@ -102,45 +84,83 @@ impl Mem{
         }
     }
 
-    fn exec_save_to_file(&self)->impl Future<Output=Result<(), String>>{
-        async {
-            let serialzed_mem:String;
-            // serialize and store in string
-            match serde_json::to_string(&self.map){
-                Ok(msg)=> {
-                    serialzed_mem = msg;
-                },
-                Err(err)=> return Err(err.to_string())
-            };
-            let file:File = match self.write_fh.get_handle().await {
-                Ok(f)=> f,
-                Err(e) => return Err(e)
-            };
-            match write_file(file, serialzed_mem).await{
-                Ok(_) => Ok(()),
-                Err(e) => return Err(e)
-            }
+    // fn exec_save_to_file(&self)->impl Future<Output=Result<(), String>>{
+    //     async {
+    //         let serialzed_mem:String;
+    //         // serialize and store in string
+    //         match serde_json::to_string(&self.map){
+    //             Ok(msg)=> {
+    //                 serialzed_mem = msg;
+    //             },
+    //             Err(err)=> return Err(err.to_string())
+    //         };
+    //         let file:File = match self.write_fh.get_handle().await {
+    //             Ok(f)=> f,
+    //             Err(e) => return Err(e)
+    //         };
+    //         match write_file(file, serialzed_mem).await{
+    //             Ok(_) => Ok(()),
+    //             Err(e) => return Err(e)
+    //         }
+    //     }
+    // }
+
+    // fn exec_load_from_file(&mut self)-> impl Future<Output = Result<(), String>>{
+    //     async{
+    //         let file:File = match self.read_fh.get_handle().await{
+    //             Ok(f) => f,
+    //             Err(e) => return Err(e.to_string())
+    //         };
+
+    //         let serialized_mem:String = match read_file(file).await {
+    //             Ok(c) => c,
+    //             Err(e) => return Err(e)
+    //         };
+
+    //         self.map = match serde_json::from_str(&serialized_mem){
+    //         Ok(v) => v,
+    //         Err(e) => return Err(e.to_string())
+    //         };
+    //         Ok(())
+    //     }
+    // }
+
+    fn req_arch_load(&self, tx: &UnboundedSender<IO>){
+        if let Err(e) = tx.send(IO::ArchRead){
+            eprintln!("Umable to request load from snapshot due to error: {e}");
         }
     }
 
-    fn exec_load_from_file(&mut self)-> impl Future<Output = Result<(), String>>{
-        async{
-            let file:File = match self.read_fh.get_handle().await{
-                Ok(f) => f,
-                Err(e) => return Err(e.to_string())
-            };
-
-            let serialized_mem:String = match read_file(file).await {
-                Ok(c) => c,
-                Err(e) => return Err(e)
-            };
-
-            self.map = match serde_json::from_str(&serialized_mem){
-            Ok(v) => v,
-            Err(e) => return Err(e.to_string())
-            };
-            Ok(())
+    fn req_arch_write(&self, tx: &UnboundedSender<IO>){
+        let ser_data:String = match self.get_ser_data(){
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Unable to get serialized data to write into snapshot due to error: {e}");
+                return;
+            }
+        };
+        if let Err(e) = tx.send(IO::ArchWrite(ser_data)){
+            eprintln!("Umable to request write to snapshot due to error: {e}");
         }
+    }
+
+    pub fn get_ser_data(&self) -> Result<String, String>{
+        match serde_json::to_string(&self.map){
+            Ok(msg)=> {
+                Ok(msg)
+            },
+            Err(err)=> Err(err.to_string())
+        }
+    }
+
+    pub fn load_into_mem(&mut self, str_data:String){
+        self.map = match serde_json::from_str(&str_data){
+            Ok(v) => v,
+            Err(e) => {
+                eprint!("Unable to load snapshot due to error: {e}\n");
+                return;
+            }
+        };
     }
        
     fn key_exists(&self, key:&str)->bool{

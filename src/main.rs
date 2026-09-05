@@ -1,6 +1,5 @@
-use std::{io::stdin, eprintln, println, thread};
-// use std::sync::mpsc::{self, Sender};
-use tokio::{task, sync::mpsc::{self, UnboundedSender}};
+use std::{io::stdin, eprintln, println, thread, process::exit};
+use tokio::{sync::mpsc::{self, UnboundedSender}};
 
 mod mem;
 mod command;
@@ -10,72 +9,86 @@ mod archive_io;
 
 use mem::{Mem};
 use command::{Command, CommandTypes};
+use archive_io::{ArchiveIO};
 
+// #[derive(Default)]
 enum IO{
     Input(String),
-    CtrlC
+    Shutdown,
+    ArchRead,
+    ArchWrite(String),
+}
+
+impl Default for IO{
+    fn default() -> Self {
+        IO::ArchRead
+    }
 }
 
 #[tokio::main(flavor="current_thread")]
 async fn main(){
-    let mut db:Mem = Mem::new().await;
+     // create transmistters, receiver for message passing channel
+    let (tx_input, mut rx) = mpsc::unbounded_channel::<IO>();
+    let tx_ctrlc = tx_input.clone();
+    let tx_db = tx_input.clone();
 
-    // create transmistters, receiver for message passing channel
-    let (tx, mut rx) = mpsc::unbounded_channel::<IO>();
-    let tx1 = tx.clone();
+    // create arch_io
+    let arch_io:ArchiveIO = ArchiveIO::new().await;
+
+    // create db instance and load
+    let mut db:Mem = Mem::new(&tx_db).await;
 
     // set ctrl+c handler
-    setup_ctrl_c_handler(tx1);
+    setup_ctrl_c_handler(tx_ctrlc);
 
     // create stdin thread
-    create_input_io_thread(tx);
+    create_input_io_thread(tx_input);
 
-    
+    while let Some(i ) = rx.recv().await{
+        match i {
+            IO::Input(input) => build_and_exec_command(&mut db, input, &tx_db).await,
+            IO::Shutdown => terminate_with_write(&arch_io, &mut db).await,
+            IO::ArchRead => {
+                let str_data:String = match arch_io.read_snapshot().await{
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprint!("{e}");
+                        return;
+                    }
+                };
+
+                db.load_into_mem(str_data);
+            },
+            IO::ArchWrite(data) => {
+                match arch_io.write_snapshot(data).await {
+                    Ok(_a) => (),
+                    Err(e) => {
+                        eprint!("{e}");
+                        return;
+                    }
+                }
+            }
+        };
+    }
 }
 
-// #[tokio::main(flavor="current_thread")]
-// async fn main(){
-    // let mut db:Mem = Mem::new().await;// await this
-
-    //  // create transmitters, receiver for message passing channel
-    // let (tx, mut rx) = mpsc::unbounded_channel::<IO>();
-    // let tx1 = tx.clone();
-
-    // // set ctrlc handler that uses one transmitter
-    // setup_ctrl_c_handler(tx1);
-
-    // // create thread which uses another trasmitter
-    // create_input_io_thread(tx);
-
-    // let recv_task = task::spawn(async move{
-    //     loop{
-    //     match rx.recv().await {
-    //         // if command input is received
-    //         Some(IO::Input(input)) => build_and_exec_command(&mut db, input).await,
-    //             // if ctrlc is received 
-    //         Some(IO::CtrlC) => terminate_with_exit_cmd(&mut db).await,
-    //         None => eprintln!("Recv error")
-    //     };
-    // }
-    // });
-
-    // match recv_task.await{
-    //     Ok(_a) => return Ok(()),
-    //     Err(_e) => eprintln!("Exiting the program due to error")
-    // };
-    // Ok(())
-// }
-
-fn terminate_with_exit_cmd(db: &mut Mem) -> impl Future<Output=()> {
-    async{
-        println!("\nExiting on Ctrl+C...");
-        let cmd:Command = Command::new(&["EXIT"]);
-        match &mut db.exec(cmd).await{
-            Ok(_msg) => (),
-            Err(_e) => ()
-        };
-        ()
-    }
+async fn terminate_with_write(arch_io: &ArchiveIO, db: &mut Mem) {
+    match db.get_ser_data(){
+        Ok(data) => {
+            match arch_io.write_snapshot(data).await {
+                Ok(_a) => (),
+                Err(e) => {
+                    eprint!("{e}");
+                    return;
+                }
+            };
+        },
+        Err(e) => {
+            eprintln!("Unable to write to snapshot due to error: {e}");
+        }
+    };
+    println!("\nExiting...");
+    exit(0);
 }
 
 fn create_input_io_thread(tx:UnboundedSender<IO>){
@@ -95,14 +108,14 @@ fn create_input_io_thread(tx:UnboundedSender<IO>){
     });
 }
 
-fn build_and_exec_command(db: &mut Mem, input:String) -> impl Future<Output=()>{
+fn build_and_exec_command(db: &mut Mem, input:String, tx: &UnboundedSender<IO>) -> impl Future<Output=()>{
     async{
         // waits for input and stores in Vec
         let input_recv:String = input;
         let args:Vec<&str> = input_recv.trim().split(" ").collect();
         // builds and executes command
         let cmd:Command = Command::new(&args);
-        match &mut db.exec(cmd).await{
+        match &mut db.exec(cmd, tx).await{
             Ok(msg) => {println!("{msg}")},
             Err(err_msg) => {eprintln!("Error: {err_msg}")}
         };
@@ -112,7 +125,7 @@ fn build_and_exec_command(db: &mut Mem, input:String) -> impl Future<Output=()>{
 
 fn setup_ctrl_c_handler(tx:UnboundedSender<IO>){
      match ctrlc::set_handler(move|| {
-        if let Err(e) = tx.send(IO::CtrlC){
+        if let Err(e) = tx.send(IO::Shutdown){
             eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
         }
     }) {
