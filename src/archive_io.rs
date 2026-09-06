@@ -1,28 +1,34 @@
-use std::{env, fs::File};
+use std::{env};
+
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     file_handler::FileHandler,
-    file_op::{write_file, read_file}
+    file_op::{write_file, read_file},
+    mem::{DBEvent}
 };
 
-#[derive(Default)]
+pub enum ArchEvent{
+    ReadReq,
+    WriteReq(String)
+}
+
 pub struct ArchiveIO{
     sn_reader: FileHandler,
     sn_writer: FileHandler,
-    aof_fh:FileHandler
+    aof_fh:FileHandler,
+    tx: UnboundedSender<DBEvent>
 }
 
 impl ArchiveIO{
-    pub fn new()->impl Future<Output = ArchiveIO>{
-        async{
-            let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-            let sn_writer:FileHandler = FileHandler::new(&file_path, true, false, true, true);
-            let sn_reader:FileHandler = FileHandler::new(&file_path, false, true, false, false);
-            let file_path:String = env::var("aof_path").unwrap_or_else(|_| String::from("archive/aof.json"));
-            let aof_fh:FileHandler = FileHandler::new(&file_path, true, true, true, true);
-            
-            ArchiveIO{sn_reader, sn_writer, aof_fh}
-        }
+    pub fn new(tx: UnboundedSender<DBEvent>)->ArchiveIO{
+        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
+        let sn_writer:FileHandler = FileHandler::new(&file_path, true, false, true, true);
+        let sn_reader:FileHandler = FileHandler::new(&file_path, false, true, false, false);
+        let file_path:String = env::var("aof_path").unwrap_or_else(|_| String::from("archive/aof.json"));
+        let aof_fh:FileHandler = FileHandler::new(&file_path, true, true, true, true);
+        
+        ArchiveIO{sn_reader, sn_writer, aof_fh, tx}
     }
 
     pub async fn write_snapshot(&self, buf:String) -> Result<(), String>{
@@ -31,15 +37,33 @@ impl ArchiveIO{
             Err(e) => return Err(e)
         };
 
-        write_file(file, buf).await
+        match write_file(file, buf).await{
+            Ok(()) => {
+                if let Err(e) = self.tx.send(DBEvent::WriteRes) {
+                    Err(e.to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            Err(e) => Err(e)
+        }
     }
 
-    pub async fn read_snapshot(&self) -> Result<String, String>{
+    pub async fn read_snapshot(&self) -> Result<(), String>{
         let file = match self.sn_reader.get_handle().await {
             Ok(f) => f,
             Err(e) => return Err(e)
         };
 
-        read_file(file).await
+        match read_file(file).await{
+            Ok(d) => {
+                if let Err(e) = self.tx.send(DBEvent::ReadRes(d)) {
+                    Err(e.to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            Err(e) => Err(e)
+        }
     }
 }
