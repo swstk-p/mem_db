@@ -30,7 +30,7 @@ impl ArchiveIO{
         ArchiveIO{sn_reader, sn_writer, aof_fh, tx}
     }
 
-    pub async fn write_snapshot(&self, buf:String, shutdown:bool) -> Result<(), String>{
+    async fn write_snapshot(&self, buf:String, shutdown:bool) -> Result<(), String>{
         let file = match self.sn_writer.get_handle().await {
             Ok(f) => f,
             Err(e) => return Err(e)
@@ -48,7 +48,7 @@ impl ArchiveIO{
         }
     }
 
-    pub async fn read_snapshot(&self) -> Result<(), String>{
+    async fn read_snapshot(&self) -> Result<(), String>{
         let file = match self.sn_reader.get_handle().await {
             Ok(f) => f,
             Err(e) => return Err(e)

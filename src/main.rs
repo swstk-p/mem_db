@@ -28,12 +28,12 @@ async fn main(){
     let db_ev_tx2: UnboundedSender<DBEvent> = db_ev_tx.clone();
 
     println!("starting arch channel...");
-    // create arch_io
+    // create arch_io and start service
     let arch_io:ArchiveIO = ArchiveIO::new(db_ev_tx);
     let arch_handle:JoinHandle<()> = start_arch_channel(arch_io, arch_ev_rx);
 
     println!("starting db channel...");
-    // create db instance and load
+    // create db instance and start service
     let db:Mem = Mem::new(&arch_ev_tx);
     let db_handle:JoinHandle<()> = start_db_channel(db, arch_ev_tx, user_ev_tx, db_ev_rx);
 
@@ -45,7 +45,8 @@ async fn main(){
     // create stdin thread
     create_input_io_thread(user_ev_tx3);
 
-    println!("starting user channel...");
+    println!("starting user channel...\n");
+    // start user service
     let user_handle:JoinHandle<()> = start_user_channel(db_ev_tx2, user_ev_rx);
 
     let (arch_res, db_res, user_res) = tokio::join!(arch_handle, db_handle, user_handle);

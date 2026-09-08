@@ -14,8 +14,8 @@ pub struct Command{
     pub command: CommandTypes
 }
 
-impl<'a> Command {
-    pub fn new(args: &[&'a str])->Command{
+impl Command {
+    pub fn new(args: &[&str])->Command{
         // returns a new command that is of type CommmandTypes based on the first arg passed
         match args.get(0){
             Some(arg)=> {

@@ -28,7 +28,7 @@ impl Mem{
     }
 
     // Returns Ok(&str) intended for print for now
-    pub fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
+    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
         // matches command type to determine execution
         match cmd.command {
             CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
@@ -107,7 +107,7 @@ impl Mem{
         }
     }
 
-    pub fn get_ser_data(&self) -> Result<String, String>{
+    fn get_ser_data(&self) -> Result<String, String>{
         match serde_json::to_string(&self.map){
             Ok(msg)=> {
                 Ok(msg)
@@ -116,7 +116,7 @@ impl Mem{
         }
     }
 
-    pub fn load_into_mem(&mut self, str_data:String){
+    fn load_into_mem(&mut self, str_data:String){
         self.map = match serde_json::from_str(&str_data){
             Ok(v) => v,
             Err(e) => {
@@ -126,7 +126,7 @@ impl Mem{
         };
     }
 
-    pub fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent){
+    fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent){
         match e {
             DBEvent::WriteRes { shutdown } => {
                 if shutdown {
@@ -160,6 +160,4 @@ impl Mem{
                 }
             }
     }
-
-    // fn archive_snapshot()
 }
