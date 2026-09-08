@@ -34,7 +34,7 @@ async fn main(){
 
     println!("starting db channel...");
     // create db instance and load
-    let db:Mem = Mem::new(&arch_ev_tx).await;
+    let db:Mem = Mem::new(&arch_ev_tx);
     let db_handle:JoinHandle<()> = start_db_channel(db, arch_ev_tx, user_ev_tx, db_ev_rx);
 
     println!("setting up ctrl c handler...");
@@ -60,25 +60,6 @@ async fn main(){
     }
 
 }
-
-// async fn terminate_with_write(arch_io: &ArchiveIO, db: &mut Mem) {
-//     match db.get_ser_data(){
-//         Ok(data) => {
-//             match arch_io.write_snapshot(data).await {
-//                 Ok(_a) => (),
-//                 Err(e) => {
-//                     eprint!("{e}");
-//                     return;
-//                 }
-//             };
-//         },
-//         Err(e) => {
-//             eprintln!("Unable to write to snapshot due to error: {e}");
-//         }
-//     };
-//     println!("\nExiting...");
-//     exit(0);
-// }
 
 fn create_input_io_thread(tx:UnboundedSender<UserEvent>){
     thread::spawn(move || {
@@ -148,7 +129,7 @@ fn start_user_channel(db_tx:UnboundedSender<DBEvent>, mut rx:UnboundedReceiver<U
                 exit(0);
             },
             UserEvent::WriteAndShutdown => {
-                if let Err(e) = &moved_db_tx.send(DBEvent::ExtWriteReq){
+                if let Err(e) = &moved_db_tx.send(DBEvent::ExtWriteReq{shutdown: true}){
                     eprint!("{e}");
                 }
             },

@@ -7,7 +7,7 @@ pub enum DBEvent{
     Exec(Command),
     WriteRes{shutdown: bool},
     ReadRes(String),
-    ExtWriteReq
+    ExtWriteReq{shutdown: bool}
 }
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
@@ -15,7 +15,7 @@ pub struct Mem{
 }
 
 impl Mem{
-    pub async fn new(tx: &UnboundedSender<ArchEvent>)-> Mem{
+    pub fn new(tx: &UnboundedSender<ArchEvent>)-> Mem{
         match dotenvy::dotenv(){
             Ok(_p) => (),
             Err(_e) => {
@@ -28,7 +28,7 @@ impl Mem{
     }
 
     // Returns Ok(&str) intended for print for now
-    pub async fn exec<'a>(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
+    pub fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
         // matches command type to determine execution
         match cmd.command {
             CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
@@ -146,7 +146,7 @@ impl Mem{
     pub async fn run_service(&mut self, e: DBEvent, ar_tx: &UnboundedSender<ArchEvent>, utx: &UnboundedSender<UserEvent>){
         match e{
                 DBEvent::Exec(cmd) => {
-                    match self.exec(cmd, ar_tx, utx).await{
+                    match self.exec(cmd, ar_tx, utx){
                         Ok(msg) => {println!("{msg}")},
                         Err(err_msg) => {eprintln!("Error: {err_msg}")}
                     }
@@ -155,8 +155,8 @@ impl Mem{
                 DBEvent::ReadRes(s) => {
                     self.load_into_mem(s);
                 },
-                DBEvent::ExtWriteReq => {
-                    self.req_arch_write(ar_tx, true);
+                DBEvent::ExtWriteReq{shutdown} => {
+                    self.req_arch_write(ar_tx, shutdown);
                 }
             }
     }
