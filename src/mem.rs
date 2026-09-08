@@ -1,12 +1,13 @@
 use std::{collections::HashMap, eprintln};
 use serde::{Serialize, Deserialize};
-use tokio::{sync::mpsc::{UnboundedSender}};
+use tokio::sync::mpsc::{UnboundedSender};
 use crate::{Command, CommandTypes, UserEvent, ArchEvent};
 
 pub enum DBEvent{
     Exec(Command),
-    WriteRes,
-    ReadRes(String)
+    WriteRes{shutdown: bool},
+    ReadRes(String),
+    ExtWriteReq
 }
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
@@ -27,7 +28,7 @@ impl Mem{
     }
 
     // Returns Ok(&str) intended for print for now
-    pub async fn exec<'a>(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, ap_tx:&UnboundedSender<UserEvent>)->Result<&str, String>{
+    pub async fn exec<'a>(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
         // matches command type to determine execution
         match cmd.command {
             CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
@@ -47,7 +48,7 @@ impl Mem{
                 }
             },
             CommandTypes::SAVE => {
-                self.req_arch_write(ar_tx);
+                self.req_arch_write(ar_tx, false);
                 Ok("Requested snapshot write")
             },
             CommandTypes::LOAD => {
@@ -55,7 +56,7 @@ impl Mem{
                 Ok("Requested load from snapshot")
             },
             CommandTypes::EXIT => {
-                if let Err(e) = ap_tx.send(UserEvent::Shutdown){
+                if let Err(e) = utx.send(UserEvent::WriteAndShutdown){
                     Err(format!("Unable to request exit due to error: {e}"))
                 }
                 else{
@@ -93,7 +94,7 @@ impl Mem{
         }
     }
 
-    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>){
+    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, shutdown:bool){
         let ser_data:String = match self.get_ser_data(){
             Ok(d) => d,
             Err(e) => {
@@ -101,7 +102,7 @@ impl Mem{
                 return;
             }
         };
-        if let Err(e) = tx.send(ArchEvent::WriteReq(ser_data)){
+        if let Err(e) = tx.send(ArchEvent::WriteReq{msg:ser_data, shutdown:shutdown}){
             eprintln!("Umable to request write to snapshot due to error: {e}");
         }
     }
@@ -125,21 +126,39 @@ impl Mem{
         };
     }
 
-    // async fn begin_channel_task(&mut self, tx:UnboundedSender<Event>, rx:UnboundedReceiver<DBEvent>){
-    //     task::spawn(async move {
-    //         let moved_tx:UnboundedSender<Event> = tx;
-    //         while let Some(i) = rx.recv().await{
-    //             match i{
-    //                 DBEvent::Exec(cmd) => {
-    //                     // self.exec(cmd, &moved_tx);
-    //                 }
-    //             }
-    //         }
-    //     });
-    // }
+    pub fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent){
+        match e {
+            DBEvent::WriteRes { shutdown } => {
+                if shutdown {
+                    if let Err(e) =  tx.send(UserEvent::Shutdown){
+                        eprint!("{e}");
+                    }
+                }
+            },
+            _ => ()
+        }
+    }
        
     fn key_exists(&self, key:&str)->bool{
         self.map.contains_key(key)
+    }
+
+    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &UnboundedSender<ArchEvent>, utx: &UnboundedSender<UserEvent>){
+        match e{
+                DBEvent::Exec(cmd) => {
+                    match self.exec(cmd, ar_tx, utx).await{
+                        Ok(msg) => {println!("{msg}")},
+                        Err(err_msg) => {eprintln!("Error: {err_msg}")}
+                    }
+                },
+                DBEvent::WriteRes{shutdown} => self.receive_write_response(utx, DBEvent::WriteRes { shutdown }),
+                DBEvent::ReadRes(s) => {
+                    self.load_into_mem(s);
+                },
+                DBEvent::ExtWriteReq => {
+                    self.req_arch_write(ar_tx, true);
+                }
+            }
     }
 
     // fn archive_snapshot()

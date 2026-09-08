@@ -10,9 +10,8 @@ use crate::{
 
 pub enum ArchEvent{
     ReadReq,
-    WriteReq(String)
+    WriteReq{msg: String, shutdown:bool}
 }
-
 pub struct ArchiveIO{
     sn_reader: FileHandler,
     sn_writer: FileHandler,
@@ -31,7 +30,7 @@ impl ArchiveIO{
         ArchiveIO{sn_reader, sn_writer, aof_fh, tx}
     }
 
-    pub async fn write_snapshot(&self, buf:String) -> Result<(), String>{
+    pub async fn write_snapshot(&self, buf:String, shutdown:bool) -> Result<(), String>{
         let file = match self.sn_writer.get_handle().await {
             Ok(f) => f,
             Err(e) => return Err(e)
@@ -39,7 +38,7 @@ impl ArchiveIO{
 
         match write_file(file, buf).await{
             Ok(()) => {
-                if let Err(e) = self.tx.send(DBEvent::WriteRes) {
+                if let Err(e) = self.tx.send(DBEvent::WriteRes{shutdown: shutdown}) {
                     Err(e.to_string())
                 } else {
                     Ok(())
@@ -65,5 +64,22 @@ impl ArchiveIO{
             },
             Err(e) => Err(e)
         }
+    }
+
+    pub async fn run_service(&self, e:ArchEvent){
+         match e{
+                ArchEvent::ReadReq => {
+                    match self.read_snapshot().await{
+                        Ok(()) => (),
+                        Err(e) => {eprintln!("{e}");}
+                    }
+                },
+                ArchEvent::WriteReq{shutdown, msg} => {
+                    match self.write_snapshot(msg, shutdown).await {
+                        Ok(()) => (),
+                        Err(e) => {eprint!("{e}");}
+                    }
+                }
+            }
     }
 }
