@@ -3,10 +3,15 @@ use std::{env};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    file_handler::FileHandler,
-    file_op::{write_file, read_file, FileReadInfo},
+    file_handler::{FileHandler, FileHandlerError},
+    file_op::{write_file, read_file, FileOpError},
     mem::{DBEvent}
 };
+
+pub enum ArchError{
+    Write{msg:String},
+    Read{msg:String}
+}
 
 pub enum ArchEvent{
     ReadReq,
@@ -30,43 +35,54 @@ impl ArchiveIO{
         ArchiveIO{sn_reader, sn_writer, aof_fh, tx}
     }
 
-    async fn write_snapshot(&self, buf:String, shutdown:bool) -> Result<(), String>{
+    async fn write_snapshot(&self, buf:String, shutdown:bool) -> Result<(), ArchError>{
         let file = match self.sn_writer.get_handle().await {
             Ok(f) => f,
-            Err(e) => return Err(e)
+            // retry here
+            Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Write { msg }),
+            Err(FileHandlerError::FileAccess { msg }) => return Err(ArchError::Write { msg }),
+            Err(FileHandlerError::FileNotFound { msg }) => return Err(ArchError::Write { msg })
         };
 
         match write_file(file, buf).await{
             Ok(()) => {
                 if let Err(e) = self.tx.send(DBEvent::WriteRes{shutdown: shutdown}) {
-                    Err(e.to_string())
+                    // retry here
+                    Err(ArchError::Write { msg: e.to_string() })
                 } else {
                     Ok(())
                 }
             },
-            Err(e) => Err(e)
+            // retry here
+            Err(FileOpError::Write { msg }) => Err(ArchError::Write { msg }),
+            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg })
         }
     }
 
-    async fn read_snapshot(&self) -> Result<(), String>{
+    async fn read_snapshot(&self) -> Result<(), ArchError>{
         let file = match self.sn_reader.get_handle().await {
             Ok(f) => f,
-            Err(e) => return Err(e)
+            Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Read { msg }),
+            Err(FileHandlerError::FileAccess { msg }) => return Err(ArchError::Read { msg }),
+            Err(FileHandlerError::FileNotFound { msg }) => return Err(ArchError::Read { msg })
         };
 
         match read_file(file).await{
             Ok(read_info) => {
                 if read_info.bytes > 0 {
                     if let Err(e) = self.tx.send(DBEvent::ReadRes(read_info.result)) {
-                        Err(e.to_string())
+                        // retry here
+                        Err(ArchError::Read { msg: e.to_string() })
                     } else {
                         Ok(())
                     }   
                 } else {
-                    Err(format!("No data found in snapshot file to load."))
+                    Err(ArchError::Read{msg: format!("No data found in snapshot file to load.")})
                 }
             },
-            Err(e) => Err(e)
+             // retry here
+            Err(FileOpError::Write { msg }) => Err(ArchError::Read { msg }),
+            Err(FileOpError::Read { msg }) => Err(ArchError::Read { msg })
         }
     }
 
@@ -75,13 +91,17 @@ impl ArchiveIO{
                 ArchEvent::ReadReq => {
                     match self.read_snapshot().await{
                         Ok(()) => (),
-                        Err(e) => {eprintln!("{e}");}
+                        // actually retry here, and communicate error to db upon retrial failure
+                        Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
+                        Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
                     }
                 },
                 ArchEvent::WriteReq{shutdown, msg} => {
                     match self.write_snapshot(msg, shutdown).await {
                         Ok(()) => (),
-                        Err(e) => {eprint!("{e}");}
+                        // actually retry here, and communicate error to db upon retrial failure
+                        Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
+                        Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
                     }
                 }
             }

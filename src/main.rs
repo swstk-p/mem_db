@@ -9,7 +9,7 @@ mod archive_io;
 
 use mem::{Mem, DBEvent};
 use command::{Command, CommandTypes};
-use archive_io::{ArchiveIO, ArchEvent};
+use archive_io::{ArchiveIO, ArchEvent, ArchError};
 
 enum UserEvent{
     Input(String),

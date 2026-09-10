@@ -3,6 +3,18 @@ use serde::{Serialize, Deserialize};
 use tokio::sync::mpsc::{UnboundedSender};
 use crate::{Command, CommandTypes, UserEvent, ArchEvent};
 
+pub enum DBError{
+    None{msg:String},
+    // Set{msg:String},
+    Get{msg:String},
+    Del{msg:String},
+    // Save{msg:String},
+    // Load{msg:String},
+    // Exit{msg:String},
+    Serialize{msg:String},
+    Send{msg:String}
+}
+
 pub enum DBEvent{
     Exec(Command),
     WriteRes{shutdown: bool},
@@ -23,15 +35,18 @@ impl Mem{
             }
         };
         let mem:Mem = Mem{map:HashMap::new()};
-        mem.req_arch_load(&tx);
+        match mem.req_arch_load(&tx){
+            Err(DBError::Send { msg }) => eprint!("Unable to load at startup due to error: {msg}"),
+            _ => ()
+        }
         mem
     }
 
     // Returns Ok(&str) intended for print for now
-    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, String>{
+    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserEvent>)->Result<&str, DBError>{
         // matches command type to determine execution
         match cmd.command {
-            CommandTypes::NONE => Err(String::from("Invalid command. Please try again.")),
+            CommandTypes::NONE => Err(DBError::None{msg: String::from("Invalid command. Please try again.")}),
             CommandTypes::GET{key} => {
                 self.exec_get(key)
             },
@@ -57,7 +72,7 @@ impl Mem{
             },
             CommandTypes::EXIT => {
                 if let Err(e) = utx.send(UserEvent::WriteAndShutdown){
-                    Err(format!("Unable to request exit due to error: {e}"))
+                    Err(DBError::Send{msg: format!("Unable to request exit due to error: {e}")})
                 }
                 else{
                     Ok("Requesting Shutdown")
@@ -66,76 +81,84 @@ impl Mem{
         }
     }
 
-    fn exec_get(&self, key:String)->Result<&str, String>{
+    fn exec_get(&self, key:String)->Result<&str, DBError>{
         if self.key_exists(&key){
             Ok(self.map.get(&key).unwrap())
         } else {
-            Err(String::from("Key doesn't exist"))
+            Err(DBError::Get { msg: String::from("Key doesn't exist") })
         }
     }
 
-    fn exec_set(&mut self, key:String, val:String)->Result<(), String>{
+    fn exec_set(&mut self, key:String, val:String)->Result<(), DBError>{
         self.map.insert(String::from(key), val);
         Ok(())
     }
 
-    fn exec_del(&mut self, key:String)->Result<(), String>{
+    fn exec_del(&mut self, key:String)->Result<(), DBError>{
         if self.key_exists(&key){
             self.map.remove(&key);
             Ok(())
         } else {
-            Err(String::from("Key doesn't exist"))
+            Err(DBError::Del { msg: String::from("Key doesn't exist") })
         }
     }
 
-    fn req_arch_load(&self, tx: &UnboundedSender<ArchEvent>){
+    fn req_arch_load(&self, tx: &UnboundedSender<ArchEvent>) -> Result<(), DBError>{
         if let Err(e) = tx.send(ArchEvent::ReadReq){
-            eprintln!("Umable to request load from snapshot due to error: {e}");
+            Err(DBError::Send{msg: format!("Umable to request load from snapshot due to error: {e}")})
+        } else {
+            Ok(())
         }
     }
 
-    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, shutdown:bool){
+    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, shutdown:bool) -> Result<(), DBError>{
         let ser_data:String = match self.get_ser_data(){
             Ok(d) => d,
             Err(e) => {
-                eprintln!("Unable to get serialized data to write into snapshot due to error: {e}");
-                return;
+                return Err(e);
             }
         };
         if let Err(e) = tx.send(ArchEvent::WriteReq{msg:ser_data, shutdown:shutdown}){
-            eprintln!("Umable to request write to snapshot due to error: {e}");
+            Err(DBError::Send { msg: e.to_string() })
+        } else {
+            Ok(())
         }
     }
 
-    fn get_ser_data(&self) -> Result<String, String>{
+    fn get_ser_data(&self) -> Result<String, DBError>{
         match serde_json::to_string(&self.map){
             Ok(msg)=> {
                 Ok(msg)
             },
-            Err(err)=> Err(err.to_string())
+            Err(err)=> Err(DBError::Serialize { msg: err.to_string() })
         }
     }
 
-    fn load_into_mem(&mut self, str_data:String){
+    fn load_into_mem(&mut self, str_data:String) -> Result<(), DBError>{
         self.map = match serde_json::from_str(&str_data){
             Ok(v) => v,
             Err(e) => {
-                eprint!("Unable to load snapshot due to error: {e}\n");
-                return;
+                return Err(DBError::Serialize { msg: e.to_string() });
             }
         };
+        Ok(())
     }
 
-    fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent){
+    fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent) -> Result<(), DBError>{
         match e {
             DBEvent::WriteRes { shutdown } => {
                 if shutdown {
                     if let Err(e) =  tx.send(UserEvent::Shutdown){
-                        eprint!("{e}");
+                        Err(DBError::Send { msg: e.to_string() })
+                    } else {
+                        Ok(())
                     }
+                } else {
+                    Ok(())
                 }
             },
-            _ => ()
+            _ => Ok(())
+
         }
     }
        
@@ -148,15 +171,36 @@ impl Mem{
                 DBEvent::Exec(cmd) => {
                     match self.exec(cmd, ar_tx, utx){
                         Ok(msg) => {println!("{msg}")},
-                        Err(err_msg) => {eprintln!("Error: {err_msg}")}
+                        Err(DBError::Get { msg }) => {eprintln!("Get Error: {msg}")},
+                        // Err(DBError::Set { msg }) => {eprintln!("Set Error: {msg}")},
+                        Err(DBError::Del { msg }) => {eprintln!("Del Error: {msg}")},
+                        // Err(DBError::Load { msg }) => {eprintln!("Load {msg}")},
+                        // Err(DBError::Exit { msg }) => {eprintln!("Exit Error: {msg}")},
+                        // Err(DBError::Save { msg }) => {eprintln!("Save Error: {msg}")},
+                        Err(DBError::None { msg }) => {eprintln!("None Error: {msg}")},
+                        // retry here
+                        Err(DBError::Serialize { msg }) => {eprintln!("Serialize Error: {msg}")},
+                        Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
                     }
                 },
-                DBEvent::WriteRes{shutdown} => self.receive_write_response(utx, DBEvent::WriteRes { shutdown }),
+                DBEvent::WriteRes{shutdown} => match self.receive_write_response(utx, DBEvent::WriteRes { shutdown }){
+                    // retry here
+                    Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
+                    _ => ()
+                }
                 DBEvent::ReadRes(s) => {
-                    self.load_into_mem(s);
+                    match self.load_into_mem(s){
+                        // retry here
+                        Err(DBError::Serialize { msg }) => {eprintln!("Send Error: {msg}")}
+                    _ => ()
+                    }
                 },
                 DBEvent::ExtWriteReq{shutdown} => {
-                    self.req_arch_write(ar_tx, shutdown);
+                    match self.req_arch_write(ar_tx, shutdown){
+                        //retry here
+                        Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
+                        _ => ()
+                    }
                 }
             }
     }
