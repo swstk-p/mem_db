@@ -63,12 +63,18 @@ impl Mem{
                 }
             },
             CommandTypes::SAVE => {
-                self.req_arch_write(ar_tx, false);
-                Ok("Requested snapshot write")
+                if let Err(DBError::Send { msg }) = self.req_arch_write(ar_tx, false){
+                    Err(DBError::Send { msg })
+                } else {
+                    Ok("Requested snapshot write")
+                }
             },
             CommandTypes::LOAD => {
-                self.req_arch_load(ar_tx);
-                Ok("Requested load from snapshot")
+                if let Err(DBError::Send { msg }) = self.req_arch_load(ar_tx){
+                    Err(DBError::Send { msg })
+                } else {
+                    Ok("Requested snapshot read")
+                }
             },
             CommandTypes::EXIT => {
                 if let Err(e) = utx.send(UserEvent::WriteAndShutdown){
@@ -200,7 +206,7 @@ impl Mem{
                         //retry here
                         Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
                         _ => ()
-                    }
+                    };
                 }
             }
     }
