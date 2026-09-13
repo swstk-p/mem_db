@@ -150,20 +150,20 @@ impl Mem{
         Ok(())
     }
 
-    fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent) -> Result<(), DBError>{
+    fn receive_write_response(&self, tx: &UnboundedSender<UserEvent>, e:DBEvent) -> Result<bool, DBError>{
         match e {
             DBEvent::WriteRes { shutdown } => {
                 if shutdown {
                     if let Err(e) =  tx.send(UserEvent::Shutdown){
                         Err(DBError::Send { msg: e.to_string() })
                     } else {
-                        Ok(())
+                        Ok((true))
                     }
                 } else {
-                    Ok(())
+                    Ok((false))
                 }
             },
-            _ => Ok(())
+            _ => Ok((false))
 
         }
     }
@@ -172,41 +172,69 @@ impl Mem{
         self.map.contains_key(key)
     }
 
-    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &UnboundedSender<ArchEvent>, utx: &UnboundedSender<UserEvent>){
+    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &UnboundedSender<ArchEvent>, utx: &UnboundedSender<UserEvent>)->bool{
         match e{
                 DBEvent::Exec(cmd) => {
                     match self.exec(cmd, ar_tx, utx){
-                        Ok(msg) => {println!("{msg}")},
-                        Err(DBError::Get { msg }) => {eprintln!("Get Error: {msg}")},
+                        Ok(msg) => {
+                            println!("{msg}");
+                            false
+                        },
+                        Err(DBError::Get { msg }) => {
+                            eprintln!("Get Error: {msg}");
+                            false
+                        },
                         // Err(DBError::Set { msg }) => {eprintln!("Set Error: {msg}")},
-                        Err(DBError::Del { msg }) => {eprintln!("Del Error: {msg}")},
+                        Err(DBError::Del { msg }) => {
+                            eprintln!("Del Error: {msg}");
+                            false
+                        },
                         // Err(DBError::Load { msg }) => {eprintln!("Load {msg}")},
                         // Err(DBError::Exit { msg }) => {eprintln!("Exit Error: {msg}")},
                         // Err(DBError::Save { msg }) => {eprintln!("Save Error: {msg}")},
-                        Err(DBError::None { msg }) => {eprintln!("None Error: {msg}")},
+                        Err(DBError::None { msg }) => {
+                            eprintln!("None Error: {msg}");
+                            false
+                        },
                         // retry here
-                        Err(DBError::Serialize { msg }) => {eprintln!("Serialize Error: {msg}")},
-                        Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
+                        Err(DBError::Serialize { msg }) => {
+                            eprintln!("Serialize Error: {msg}");
+                            false
+                        },
+                        Err(DBError::Send { msg }) => {
+                            eprintln!("Send Error: {msg}");
+                            false
+                        }
                     }
                 },
                 DBEvent::WriteRes{shutdown} => match self.receive_write_response(utx, DBEvent::WriteRes { shutdown }){
                     // retry here
-                    Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
-                    _ => ()
+                    Err(DBError::Send { msg }) => {
+                        eprintln!("Send Error: {msg}");
+                        false
+                    },
+                    Ok(shutdown) => shutdown,
+                    _ => false
                 }
                 DBEvent::ReadRes(s) => {
                     match self.load_into_mem(s){
                         // retry here
-                        Err(DBError::Serialize { msg }) => {eprintln!("Send Error: {msg}")}
-                    _ => ()
+                        Err(DBError::Serialize { msg }) => {
+                            eprintln!("Send Error: {msg}");
+                            false
+                        }
+                    _ => false
                     }
                 },
                 DBEvent::ExtWriteReq{shutdown} => {
                     match self.req_arch_write(ar_tx, shutdown){
                         //retry here
-                        Err(DBError::Send { msg }) => {eprintln!("Send Error: {msg}")}
-                        _ => ()
-                    };
+                        Err(DBError::Send { msg }) => {
+                            eprintln!("Send Error: {msg}");
+                            false
+                        }
+                        _ => false
+                    }
                 }
             }
     }

@@ -1,21 +1,17 @@
-use std::{eprintln, io::stdin, process::exit, thread};
-use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender}, task::JoinHandle};
+use std::{eprintln};
+use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender}, task};
 
 mod mem;
 mod command;
 mod file_handler;
 mod file_op;
 mod archive_io;
+mod user_input;
 
 use mem::{Mem, DBEvent};
 use command::{Command, CommandTypes};
 use archive_io::{ArchiveIO, ArchEvent, ArchError};
-
-enum UserEvent{
-    Input(String),
-    Shutdown,
-    WriteAndShutdown
-}
+use user_input::{UserInput, UserEvent};
 
 #[tokio::main(flavor="current_thread")]
 async fn main(){
@@ -30,24 +26,19 @@ async fn main(){
     println!("starting arch channel...");
     // create arch_io and start service
     let arch_io:ArchiveIO = ArchiveIO::new(db_ev_tx);
-    let arch_handle:JoinHandle<()> = start_arch_channel(arch_io, arch_ev_rx);
+    let arch_handle:task::JoinHandle<()> = start_arch_channel(arch_io, arch_ev_rx);
 
     println!("starting db channel...");
     // create db instance and start service
     let db:Mem = Mem::new(&arch_ev_tx);
-    let db_handle:JoinHandle<()> = start_db_channel(db, arch_ev_tx, user_ev_tx, db_ev_rx);
+    let db_handle:task::JoinHandle<()> = start_db_channel(db, arch_ev_tx, user_ev_tx, db_ev_rx);
 
-    println!("setting up ctrl c handler...");
-    // set ctrl+c handler
-    setup_ctrl_c_handler(user_ev_tx2);
-
-    println!("setting input thread...");
-    // create stdin thread
-    create_input_io_thread(user_ev_tx3);
+    // set user input instance
+    let user_ipnut:UserInput = UserInput::new(user_ev_tx3, user_ev_tx2, db_ev_tx2);
 
     println!("starting user channel...\n");
     // start user service
-    let user_handle:JoinHandle<()> = start_user_channel(db_ev_tx2, user_ev_rx);
+    let user_handle:task::JoinHandle<()> = start_user_input_channel(user_ipnut, user_ev_rx);
 
     let (arch_res, db_res, user_res) = tokio::join!(arch_handle, db_handle, user_handle);
     if let Err(e) = arch_res{
@@ -62,57 +53,21 @@ async fn main(){
 
 }
 
-fn create_input_io_thread(tx:UnboundedSender<UserEvent>){
-    thread::spawn(move || {
-        loop{
-            // performs blocking IO and sends input to main thread via thread channel
-            let mut input:String = String::new();
-            match stdin().read_line(&mut input){
-                Ok(_i) => (),
-                Err(_) => continue
-            };
-            match tx.send(UserEvent::Input(input)){
-                    Ok(a) => a,
-                    Err(e) => eprintln!("Unable to read input command due to error: {e}.")
-                };
-        }
-    });
-}
-
-fn build_and_exec_command(input:String, tx: &UnboundedSender<DBEvent>){
-    // waits for input and stores in Vec
-    let input_recv:String = input;
-    let args:Vec<&str> = input_recv.trim().split(" ").collect();
-    // builds and executes command
-    let cmd:Command = Command::new(&args);
-    if let Err(e) = tx.send(DBEvent::Exec(cmd)){
-        eprintln!("{e}");
-    }
-}
-
-fn setup_ctrl_c_handler(tx:UnboundedSender<UserEvent>){
-     match ctrlc::set_handler(move|| {
-        if let Err(e) = tx.send(UserEvent::WriteAndShutdown){
-            eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
-        }
-    }) {
-        Ok(_b) => (),
-        Err(e) => eprintln!("Unable to listen to CTRL+C due to error: {e}.\t Use EXIT command to terminate.")
-    };
-}
-
-fn start_db_channel(db:Mem, ar_tx:UnboundedSender<ArchEvent>, utx:UnboundedSender<UserEvent>, mut rx: UnboundedReceiver<DBEvent>) -> JoinHandle<()>{
+fn start_db_channel(db:Mem, ar_tx:UnboundedSender<ArchEvent>, utx:UnboundedSender<UserEvent>, mut rx: UnboundedReceiver<DBEvent>) -> task::JoinHandle<()>{
     tokio::spawn(async move{
         let moved_utx:UnboundedSender<UserEvent> = utx;
         let moved_ar_tx:UnboundedSender<ArchEvent> = ar_tx;
         let mut moved_db: Mem = db;
         while let Some(e) = rx.recv().await{
-            moved_db.run_service(e, &moved_ar_tx, &moved_utx).await;
+            let shutdown:bool = moved_db.run_service(e, &moved_ar_tx, &moved_utx).await;
+            if shutdown{
+                break;
+            }
         }
     })
 }
 
-fn start_arch_channel(arch_io:ArchiveIO, mut rx:UnboundedReceiver<ArchEvent>) -> JoinHandle<()>{
+fn start_arch_channel(arch_io:ArchiveIO, mut rx:UnboundedReceiver<ArchEvent>) -> task::JoinHandle<()>{
     tokio::spawn(async move{
         let moved_arch_io:ArchiveIO = arch_io;
         while let Some(e) = rx.recv().await{
@@ -121,23 +76,11 @@ fn start_arch_channel(arch_io:ArchiveIO, mut rx:UnboundedReceiver<ArchEvent>) ->
     })
 }
 
-fn start_user_channel(db_tx:UnboundedSender<DBEvent>, mut rx:UnboundedReceiver<UserEvent>) -> JoinHandle<()>{
+fn start_user_input_channel(user_input:UserInput, mut rx:UnboundedReceiver<UserEvent>) -> task::JoinHandle<()>{
     tokio::spawn(async move{
-        let moved_db_tx:UnboundedSender<DBEvent> = db_tx;
+        let moved_user_input:UserInput = user_input;
         while let Some(e) = rx.recv().await{
-        match e {
-            UserEvent::Shutdown => {
-                exit(0);
-            },
-            UserEvent::WriteAndShutdown => {
-                if let Err(e) = &moved_db_tx.send(DBEvent::ExtWriteReq{shutdown: true}){
-                    eprint!("{e}");
-                }
-            },
-            UserEvent::Input(input) => {
-                build_and_exec_command(input, &moved_db_tx);
-            }
+            moved_user_input.run_service(e).await;
         }
-       } 
     })
 }
