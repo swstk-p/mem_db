@@ -1,10 +1,9 @@
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use std::{process::exit, thread::{self, JoinHandle}, io::stdin};
+use std::{thread::{self, JoinHandle}, io::stdin};
 use crate::{DBEvent, Command};
 
 pub enum UserInputEvent{
     Input(String),
-    Shutdown,
     WriteAndShutdown
 }
 
@@ -25,10 +24,6 @@ impl UserInput{
             None => return
         };
         match e {
-            UserInputEvent::Shutdown => {
-                exit(0);
-                // return false;
-            },
             UserInputEvent::WriteAndShutdown => {
                 if let Err(e) = t.send(DBEvent::ExtWriteReq{shutdown: true}){
                     eprint!("{e}");

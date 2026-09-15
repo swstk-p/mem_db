@@ -1,7 +1,7 @@
 use std::{collections::HashMap, eprintln};
 use serde::{Serialize, Deserialize};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use crate::{Command, CommandTypes, UserInputEvent, ArchEvent};
+use crate::{Command, CommandTypes, UserInputEvent, ArchEvent, TaskEvent};
 
 pub enum DBError{
     None{msg:String},
@@ -150,11 +150,11 @@ impl Mem{
         Ok(())
     }
 
-    fn receive_write_response(&self, tx: &UnboundedSender<UserInputEvent>, e:DBEvent) -> Result<(), DBError>{
+    fn receive_write_response(&self, tx: &UnboundedSender<TaskEvent>, e:DBEvent) -> Result<(), DBError>{
         match e {
             DBEvent::WriteRes { shutdown } => {
                 if shutdown {
-                    if let Err(e) =  tx.send(UserInputEvent::Shutdown){
+                    if let Err(e) =  tx.send(TaskEvent::SafeShutdown){
                         Err(DBError::Send { msg: e.to_string() })
                     } else {
                         Ok(())
@@ -172,12 +172,16 @@ impl Mem{
         self.map.contains_key(key)
     }
 
-    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &WeakUnboundedSender<ArchEvent>, utx: &WeakUnboundedSender<UserInputEvent>){
+    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &WeakUnboundedSender<ArchEvent>, utx: &WeakUnboundedSender<UserInputEvent>, task_tx: &WeakUnboundedSender<TaskEvent>){
         let ar_t:UnboundedSender<ArchEvent> = match ar_tx.upgrade(){
             Some(t) => t,
             None => return
         };
         let ut:UnboundedSender<UserInputEvent> = match utx.upgrade(){
+            Some(t) => t,
+            None => return
+        };
+        let tsk:UnboundedSender<TaskEvent> = match task_tx.upgrade(){
             Some(t) => t,
             None => return
         };
@@ -209,7 +213,7 @@ impl Mem{
                         }
                     }
                 },
-                DBEvent::WriteRes{shutdown} => match self.receive_write_response(&ut, DBEvent::WriteRes { shutdown }){
+                DBEvent::WriteRes{shutdown} => match self.receive_write_response(&tsk, DBEvent::WriteRes { shutdown }){
                     // retry here
                     Err(DBError::Send { msg }) => {
                         eprintln!("Send Error: {msg}");

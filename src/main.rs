@@ -10,7 +10,7 @@ use mem::{DBEvent};
 use command::{Command, CommandTypes};
 use archive_io::{ArchEvent};
 use user_input::{UserInputEvent};
-use task_manager::TaskManager;
+use task_manager::{TaskManager, TaskEvent};
 
 #[tokio::main(flavor="current_thread")]
 async fn main(){
