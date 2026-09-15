@@ -1,52 +1,57 @@
-use tokio::sync::mpsc::{UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use std::{process::exit, thread::{self, JoinHandle}, io::stdin};
 use crate::{DBEvent, Command};
 
-pub enum UserEvent{
+pub enum UserInputEvent{
     Input(String),
     Shutdown,
     WriteAndShutdown
 }
 
 pub struct UserInput{
-    db_tx:Option<UnboundedSender<DBEvent>>
 }
 
 impl UserInput{
-    pub fn new(thread_tx:UnboundedSender<UserEvent>, ctrlc_tx:UnboundedSender<UserEvent>, db_tx:UnboundedSender<DBEvent>)->Self{
-        let user_input = UserInput{db_tx:Some(db_tx)};
+    pub fn new(thread_tx:WeakUnboundedSender<UserInputEvent>, ctrlc_tx:WeakUnboundedSender<UserInputEvent>)->Self{
+        let user_input = UserInput{};
         user_input.setup_ctrl_c_handler(ctrlc_tx);
         user_input.create_input_io_thread(thread_tx);
         user_input
     }
 
-    pub async fn run_service(&self, e:UserEvent) -> bool{
+    pub async fn run_service(&self, e:UserInputEvent, tx: &WeakUnboundedSender<DBEvent>){
+        let t: UnboundedSender<DBEvent> = match tx.upgrade(){
+            Some(a) => a,
+            None => return
+        };
         match e {
-            UserEvent::Shutdown => {
+            UserInputEvent::Shutdown => {
                 exit(0);
                 // return false;
             },
-            UserEvent::WriteAndShutdown => {
-                if let Err(e) = self.db_tx.as_ref().unwrap().send(DBEvent::ExtWriteReq{shutdown: true}){
+            UserInputEvent::WriteAndShutdown => {
+                if let Err(e) = t.send(DBEvent::ExtWriteReq{shutdown: true}){
                     eprint!("{e}");
-                    false
                 } else {
                     // handle closing stdin thread here
                     // break;
-                    false
                 }
             },
-            UserEvent::Input(input) => {
-                self.build_and_exec_command(input);
-                false
+            UserInputEvent::Input(input) => {
+                self.build_and_exec_command(input, &t);
             }
         }
     }
 
-    fn setup_ctrl_c_handler(&self, tx:UnboundedSender<UserEvent>){
+    fn setup_ctrl_c_handler(&self, tx:WeakUnboundedSender<UserInputEvent>){
         match ctrlc::set_handler(move|| {
-            if let Err(e) = tx.send(UserEvent::WriteAndShutdown){
-                eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
+            match tx.upgrade(){
+                Some(t) => {
+                    if let Err(e) = t.send(UserInputEvent::WriteAndShutdown){
+                        eprintln!("Unable to safely exit after forced termination due to error: {e}.\tTry command EXIT instead.")
+                    }
+                },
+                None => eprintln!("Unable to listen to CTRL+C due to error: Channel already shutdown.")
             }
         }) {
             Ok(_b) => (),
@@ -54,18 +59,18 @@ impl UserInput{
         };
     }
 
-    fn build_and_exec_command(&self, input:String){
+    fn build_and_exec_command(&self, input:String, tx:&UnboundedSender<DBEvent>){
         // waits for input and stores in Vec
         let input_recv:String = input;
         let args:Vec<&str> = input_recv.trim().split(" ").collect();
         // builds and executes command
         let cmd:Command = Command::new(&args);
-        if let Err(e) = self.db_tx.as_ref().unwrap().send(DBEvent::Exec(cmd)){
+        if let Err(e) = tx.send(DBEvent::Exec(cmd)){
             eprintln!("{e}");
         }
     }
 
-    fn create_input_io_thread(&self, tx:UnboundedSender<UserEvent>) -> JoinHandle<()>{
+    fn create_input_io_thread(&self, tx:WeakUnboundedSender<UserInputEvent>) -> JoinHandle<()>{
         thread::spawn(move || {
             loop{
                 // performs blocking IO and sends input to main thread via thread channel
@@ -74,10 +79,15 @@ impl UserInput{
                     Ok(_i) => (),
                     Err(_) => continue
                 };
-                match tx.send(UserEvent::Input(input)){
-                        Ok(a) => a,
-                        Err(e) => eprintln!("Unable to read input command due to error: {e}.")
-                    };
+                match tx.upgrade() {
+                    Some(t) => {
+                        match t.send(UserInputEvent::Input(input)){
+                            Ok(a) => a,
+                            Err(e) => eprintln!("Unable to read input command due to error: {e}.")
+                        };
+                    },
+                    None => break
+                }
             }
         })
     }
