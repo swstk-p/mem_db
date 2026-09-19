@@ -1,14 +1,15 @@
 use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join};
 
-use crate::{archive_io::{ArchEvent, ArchiveIO}, mem::{DBEvent, Mem}, task_manager::TaskEvent::SafeShutdown, user_input::{UserInput, UserInputEvent}};
+use crate::{archive_io::{ArchEvent, ArchiveIO}, mem::{DBEvent, Mem}, task_manager::TaskEvent::{BeginShutdown, SafeShutdown}, user_input::{UserInput, UserInputEvent}};
 
 pub enum TaskEvent{
+    BeginShutdown,
     SafeShutdown
 }
 
 struct Senders{
     user_input_tx: UnboundedSender<UserInputEvent>,
-    db_tx: UnboundedSender<DBEvent>,
+    pub db_tx: UnboundedSender<DBEvent>,
     arch_io_tx: UnboundedSender<ArchEvent>,
     tx: UnboundedSender<TaskEvent>
 }
@@ -60,10 +61,22 @@ impl Protocol{
     }
 
     async fn run(&mut self, e:TaskEvent){
+        match self.txs{
+            None => {
+                eprintln!("Unable to run protocol as channels have already been dropped.");
+                return;
+            },
+            _ => ()
+        };
         match e{
             SafeShutdown => {
                 if let Some(txs) = self.txs.take(){
                     let Senders{..} = txs;
+                }
+            },
+            BeginShutdown => {
+                if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { shutdown: true }){
+                    eprintln!("Error in Shutdown protocol: {e}");
                 }
             }
         };

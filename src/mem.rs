@@ -43,7 +43,7 @@ impl Mem{
     }
 
     // Returns Ok(&str) intended for print for now
-    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, utx:&UnboundedSender<UserInputEvent>)->Result<&str, DBError>{
+    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, ttx:&UnboundedSender<TaskEvent>)->Result<&str, DBError>{
         // matches command type to determine execution
         match cmd.command {
             CommandTypes::NONE => Err(DBError::None{msg: String::from("Invalid command. Please try again.")}),
@@ -77,7 +77,7 @@ impl Mem{
                 }
             },
             CommandTypes::EXIT => {
-                if let Err(e) = utx.send(UserInputEvent::WriteAndShutdown){
+                if let Err(e) = ttx.send(TaskEvent::BeginShutdown){
                     Err(DBError::Send{msg: format!("Unable to request exit due to error: {e}")})
                 }
                 else{
@@ -187,7 +187,7 @@ impl Mem{
         };
         match e{
                 DBEvent::Exec(cmd) => {
-                    match self.exec(cmd, &ar_t, &ut){
+                    match self.exec(cmd, &ar_t, &tsk){
                         Ok(msg) => {
                             println!("{msg}");
                         },
