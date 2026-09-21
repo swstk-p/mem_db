@@ -1,6 +1,6 @@
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use std::{thread::{self, JoinHandle}, io::stdin};
-use crate::{DBEvent, Command};
+use crate::{DBEvent, Command, TaskEvent};
 
 pub enum UserInputEvent{
     Input(String),
@@ -18,14 +18,18 @@ impl UserInput{
         user_input
     }
 
-    pub async fn run_service(&self, e:UserInputEvent, tx: &WeakUnboundedSender<DBEvent>){
-        let t: UnboundedSender<DBEvent> = match tx.upgrade(){
+    pub async fn run_service(&self, e:UserInputEvent, db_tx: &WeakUnboundedSender<DBEvent>, ttx: &WeakUnboundedSender<TaskEvent>){
+        let t: UnboundedSender<DBEvent> = match db_tx.upgrade(){
             Some(a) => a,
+            None => return
+        };
+        let tx: UnboundedSender<TaskEvent> = match ttx.upgrade(){
+            Some(x) => x,
             None => return
         };
         match e {
             UserInputEvent::WriteAndShutdown => {
-                if let Err(e) = t.send(DBEvent::ExtWriteReq{shutdown: true}){
+                if let Err(e) = tx.send(TaskEvent::BeginShutdown){
                     eprint!("{e}");
                 } else {
                     // handle closing stdin thread here

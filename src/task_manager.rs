@@ -1,17 +1,20 @@
 use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join};
+use tokio_stream::{StreamExt, wrappers::IntervalStream};
 
-use crate::{archive_io::{ArchEvent, ArchiveIO}, mem::{DBEvent, Mem}, task_manager::TaskEvent::{BeginShutdown, SafeShutdown}, user_input::{UserInput, UserInputEvent}};
+use crate::{archive_io::{ArchEvent, ArchiveIO}, automatic_persistence::AutomaticPersistence, mem::{DBEvent, Mem, WriteFor}, task_manager::TaskEvent::{BeginShutdown, PeriodicSnapshot, SafeShutdown}, user_input::{UserInput, UserInputEvent}};
 
 pub enum TaskEvent{
     BeginShutdown,
-    SafeShutdown
+    SafeShutdown,
+    PeriodicSnapshot,
+    InitialLoadComplete
 }
 
 struct Senders{
     user_input_tx: UnboundedSender<UserInputEvent>,
     pub db_tx: UnboundedSender<DBEvent>,
     arch_io_tx: UnboundedSender<ArchEvent>,
-    tx: UnboundedSender<TaskEvent>
+    tx: UnboundedSender<TaskEvent>,
 }
 
 struct Receivers{
@@ -24,17 +27,21 @@ struct Receivers{
 struct Components{
     user_input:UserInput,
     db: Mem,
-    arch_io: ArchiveIO
+    arch_io: ArchiveIO,
 }
 
 struct Protocol{
-    txs: Option<Senders>
+    txs: Option<Senders>,
+    auto_persistence_task: Option<JoinHandle<()>>
+}
+
+struct Spawner{
 }
 
 pub struct TaskManager{
     components: Option<Components>,
     senders: Option<Senders>,
-    receivers: Option<Receivers>
+    receivers: Option<Receivers>,
 }
 
 impl Components{
@@ -56,8 +63,8 @@ impl Components{
 }
 
 impl Protocol{
-    fn new(txs:Senders)->Self{
-        Self{txs: Some(txs)}
+    fn new(txs:Senders, auto_persistence_task:Option<JoinHandle<()>>)->Self{
+        Self{txs: Some(txs), auto_persistence_task}
     }
 
     async fn run(&mut self, e:TaskEvent){
@@ -70,16 +77,81 @@ impl Protocol{
         };
         match e{
             SafeShutdown => {
+                match self.auto_persistence_task.take(){
+                    Some(t) => {
+                        t.abort();
+                    },
+                    None => ()
+                };
                 if let Some(txs) = self.txs.take(){
                     let Senders{..} = txs;
                 }
             },
             BeginShutdown => {
-                if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { shutdown: true }){
+                if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { purpose: WriteFor::Shutdown }){
                     eprintln!("Error in Shutdown protocol: {e}");
                 }
+            },
+            PeriodicSnapshot => {
+                if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { purpose: WriteFor::PeriodicPersistence }){
+                    eprintln!("Error in Periodic Snapshot protocol: {e}");
+                }
+            },
+            TaskEvent::InitialLoadComplete => {
+                let pp_task:JoinHandle<()> = Spawner::start_periodic_persistence_channel( self.txs.as_mut().unwrap());
+                self.auto_persistence_task = Some(pp_task);
             }
         };
+    }
+}
+
+impl Spawner{
+    pub fn start_db_channel(mut db:Mem, senders:&mut Senders, mut rx: UnboundedReceiver<DBEvent>) -> task::JoinHandle<()>{
+        let weak_arch_tx: WeakUnboundedSender<ArchEvent> = senders.arch_io_tx.downgrade();
+        let weak_tx: WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
+
+        tokio::spawn(async move{
+            while let Some(e) = rx.recv().await{
+                db.run_service(e, &weak_arch_tx, &weak_tx).await;
+            }
+        })
+    }
+
+    pub fn start_arch_channel(arch_io:ArchiveIO, senders:&mut Senders, mut rx: UnboundedReceiver<ArchEvent>) -> task::JoinHandle<()>{
+        let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
+
+        tokio::spawn(async move{
+            while let Some(e) = rx.recv().await{
+                arch_io.run_service(e, &weak_db_tx).await;
+            }
+        })
+    }
+
+    pub fn start_user_input_channel(user_input:UserInput, senders:&mut Senders, mut rx: UnboundedReceiver<UserInputEvent>) -> task::JoinHandle<()>{
+        let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
+        let weak_ttx:WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
+
+        tokio::spawn(async move{
+            while let Some(e) = rx.recv().await{
+                user_input.run_service(e, &weak_db_tx, &weak_ttx).await;
+            }
+        })
+    }
+
+    pub fn start_periodic_persistence_channel(senders:&mut Senders) -> task::JoinHandle<()>{
+        //initialize automatic persistence
+        println!("Initializing automatic persistence...");
+
+        let mut automatic_persistence:AutomaticPersistence = AutomaticPersistence::new();
+        let mut stream:IntervalStream = automatic_persistence.get_stream();
+
+        let weak_ttx: WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
+
+        tokio::spawn(async move{
+            while let Some(_i) = stream.next().await{
+                automatic_persistence.run_service(&weak_ttx).await;
+            }
+        })
     }
 }
 
@@ -101,9 +173,9 @@ impl TaskManager{
         let Receivers { user_input_rx, db_rx, arch_io_rx, rx } = self.receivers.take().unwrap();
         let Components { user_input, db, arch_io } = self.components.take().unwrap();
 
-        let arch_handle:JoinHandle<()> = self.start_arch_channel(arch_io, arch_io_rx);
-        let db_handle:JoinHandle<()> = self.start_db_channel(db, db_rx);
-        let user_input_handle:JoinHandle<()> = self.start_user_input_channel(user_input, user_input_rx);
+        let arch_handle:JoinHandle<()> = Spawner::start_arch_channel(arch_io, &mut self.senders.as_mut().unwrap(), arch_io_rx);
+        let db_handle:JoinHandle<()> = Spawner::start_db_channel(db, &mut self.senders.as_mut().unwrap(), db_rx);
+        let user_input_handle:JoinHandle<()> = Spawner::start_user_input_channel(user_input, &mut self.senders.as_mut().unwrap(), user_input_rx);
         let task_handle:JoinHandle<()> = self.start_task_channel(rx);
 
         let (task_res, arch_res, db_res, user_res) = join!(task_handle, arch_handle, db_handle, user_input_handle);
@@ -121,40 +193,8 @@ impl TaskManager{
         }
     }
 
-    fn start_db_channel(&mut self, mut db:Mem, mut rx: UnboundedReceiver<DBEvent>) -> task::JoinHandle<()>{
-        let weak_arch_tx: WeakUnboundedSender<ArchEvent> = self.senders.as_mut().unwrap().arch_io_tx.downgrade();
-        let weak_utx: WeakUnboundedSender<UserInputEvent> = self.senders.as_mut().unwrap().user_input_tx.downgrade();
-        let weak_tx: WeakUnboundedSender<TaskEvent> = self.senders.as_mut().unwrap().tx.downgrade();
-
-        tokio::spawn(async move{
-            while let Some(e) = rx.recv().await{
-                db.run_service(e, &weak_arch_tx, &weak_utx, &weak_tx).await;
-            }
-        })
-    }
-
-    fn start_arch_channel(&mut self, arch_io:ArchiveIO, mut rx: UnboundedReceiver<ArchEvent>) -> task::JoinHandle<()>{
-        let weak_db_tx:WeakUnboundedSender<DBEvent> = self.senders.as_mut().unwrap().db_tx.downgrade();
-
-        tokio::spawn(async move{
-            while let Some(e) = rx.recv().await{
-                arch_io.run_service(e, &weak_db_tx).await;
-            }
-        })
-    }
-
-    fn start_user_input_channel(&mut self, user_input:UserInput, mut rx: UnboundedReceiver<UserInputEvent>) -> task::JoinHandle<()>{
-        let weak_db_tx:WeakUnboundedSender<DBEvent> = self.senders.as_mut().unwrap().db_tx.downgrade();
-
-        tokio::spawn(async move{
-            while let Some(e) = rx.recv().await{
-                user_input.run_service(e, &weak_db_tx).await;
-            }
-        })
-    }
-
     fn start_task_channel(&mut self, mut rx: UnboundedReceiver<TaskEvent>) -> task::JoinHandle<()>{
-        let mut protocol:Protocol = Protocol::new(self.senders.take().unwrap());
+        let mut protocol:Protocol = Protocol::new(self.senders.take().unwrap(), None);
         
         tokio::spawn(async move{
             while let Some(e) = rx.recv().await{

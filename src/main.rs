@@ -5,11 +5,11 @@ mod file_op;
 mod archive_io;
 mod user_input;
 mod task_manager;
+mod automatic_persistence;
 
 use mem::{DBEvent};
 use command::{Command, CommandTypes};
 use archive_io::{ArchEvent};
-use user_input::{UserInputEvent};
 use task_manager::{TaskManager, TaskEvent};
 
 #[tokio::main(flavor="current_thread")]

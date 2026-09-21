@@ -1,7 +1,18 @@
 use std::{collections::HashMap, eprintln};
 use serde::{Serialize, Deserialize};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use crate::{Command, CommandTypes, UserInputEvent, ArchEvent, TaskEvent};
+use crate::{Command, CommandTypes, ArchEvent, TaskEvent};
+
+pub enum WriteFor{
+    Shutdown,
+    PeriodicPersistence,
+    Oneshot
+}
+
+pub enum ReadFor{
+    InitialLoad,
+    Command
+}
 
 pub enum DBError{
     None{msg:String},
@@ -17,9 +28,9 @@ pub enum DBError{
 
 pub enum DBEvent{
     Exec(Command),
-    WriteRes{shutdown: bool},
-    ReadRes(String),
-    ExtWriteReq{shutdown: bool}
+    WriteRes{purpose: WriteFor},
+    ReadRes{result:String, purpose: ReadFor},
+    ExtWriteReq{purpose: WriteFor}
 }
 #[derive(Serialize, Deserialize)]
 pub struct Mem{
@@ -35,7 +46,7 @@ impl Mem{
             }
         };
         let mem:Mem = Mem{map:HashMap::new()};
-        match mem.req_arch_load(&tx){
+        match mem.req_arch_load(&tx, ReadFor::InitialLoad){
             Err(DBError::Send { msg }) => eprint!("Unable to load at startup due to error: {msg}"),
             _ => ()
         }
@@ -63,14 +74,14 @@ impl Mem{
                 }
             },
             CommandTypes::SAVE => {
-                if let Err(DBError::Send { msg }) = self.req_arch_write(ar_tx, false){
+                if let Err(DBError::Send { msg }) = self.req_arch_write(ar_tx, WriteFor::Oneshot){
                     Err(DBError::Send { msg })
                 } else {
                     Ok("Requested snapshot write")
                 }
             },
             CommandTypes::LOAD => {
-                if let Err(DBError::Send { msg }) = self.req_arch_load(ar_tx){
+                if let Err(DBError::Send { msg }) = self.req_arch_load(ar_tx, ReadFor::Command){
                     Err(DBError::Send { msg })
                 } else {
                     Ok("Requested snapshot read")
@@ -109,22 +120,22 @@ impl Mem{
         }
     }
 
-    fn req_arch_load(&self, tx: &UnboundedSender<ArchEvent>) -> Result<(), DBError>{
-        if let Err(e) = tx.send(ArchEvent::ReadReq){
+    fn req_arch_load(&self, tx: &UnboundedSender<ArchEvent>, purpose: ReadFor) -> Result<(), DBError>{
+        if let Err(e) = tx.send(ArchEvent::ReadReq{purpose}){
             Err(DBError::Send{msg: format!("Umable to request load from snapshot due to error: {e}")})
         } else {
             Ok(())
         }
     }
 
-    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, shutdown:bool) -> Result<(), DBError>{
+    fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, purpose:WriteFor) -> Result<(), DBError>{
         let ser_data:String = match self.get_ser_data(){
             Ok(d) => d,
             Err(e) => {
                 return Err(e);
             }
         };
-        if let Err(e) = tx.send(ArchEvent::WriteReq{msg:ser_data, shutdown:shutdown}){
+        if let Err(e) = tx.send(ArchEvent::WriteReq{msg:ser_data, purpose}){
             Err(DBError::Send { msg: e.to_string() })
         } else {
             Ok(())
@@ -140,25 +151,30 @@ impl Mem{
         }
     }
 
-    fn load_into_mem(&mut self, str_data:String) -> Result<(), DBError>{
+    fn load_into_mem(&mut self, str_data:String, purpose:ReadFor, ttx: &UnboundedSender<TaskEvent>) -> Result<(), DBError>{
         self.map = match serde_json::from_str(&str_data){
             Ok(v) => v,
             Err(e) => {
                 return Err(DBError::Serialize { msg: e.to_string() });
             }
         };
-        Ok(())
+        match purpose{
+            ReadFor::InitialLoad => {
+                if let Err(e) = ttx.send(TaskEvent::InitialLoadComplete){
+                    return Err(DBError::Send { msg: e.to_string() })
+                } else {
+                    Ok(())
+                }
+            },
+            _ => Ok(())
+        }
     }
 
-    fn receive_write_response(&self, tx: &UnboundedSender<TaskEvent>, e:DBEvent) -> Result<(), DBError>{
-        match e {
-            DBEvent::WriteRes { shutdown } => {
-                if shutdown {
-                    if let Err(e) =  tx.send(TaskEvent::SafeShutdown){
-                        Err(DBError::Send { msg: e.to_string() })
-                    } else {
-                        Ok(())
-                    }
+    fn receive_write_response(&self, tx: &UnboundedSender<TaskEvent>, purpose:WriteFor) -> Result<(), DBError>{
+        match purpose {
+            WriteFor::Shutdown => {
+                if let Err(e) =  tx.send(TaskEvent::SafeShutdown){
+                    Err(DBError::Send { msg: e.to_string() })
                 } else {
                     Ok(())
                 }
@@ -172,12 +188,8 @@ impl Mem{
         self.map.contains_key(key)
     }
 
-    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &WeakUnboundedSender<ArchEvent>, utx: &WeakUnboundedSender<UserInputEvent>, task_tx: &WeakUnboundedSender<TaskEvent>){
+    pub async fn run_service(&mut self, e: DBEvent, ar_tx: &WeakUnboundedSender<ArchEvent>, task_tx: &WeakUnboundedSender<TaskEvent>){
         let ar_t:UnboundedSender<ArchEvent> = match ar_tx.upgrade(){
-            Some(t) => t,
-            None => return
-        };
-        let ut:UnboundedSender<UserInputEvent> = match utx.upgrade(){
             Some(t) => t,
             None => return
         };
@@ -213,15 +225,15 @@ impl Mem{
                         }
                     }
                 },
-                DBEvent::WriteRes{shutdown} => match self.receive_write_response(&tsk, DBEvent::WriteRes { shutdown }){
+                DBEvent::WriteRes{purpose: write_for} => match self.receive_write_response(&tsk, write_for){
                     // retry here
                     Err(DBError::Send { msg }) => {
                         eprintln!("Send Error: {msg}");
                     },
                     _ => ()
                 }
-                DBEvent::ReadRes(s) => {
-                    match self.load_into_mem(s){
+                DBEvent::ReadRes{result:s, purpose} => {
+                    match self.load_into_mem(s, purpose, &tsk){
                         // retry here
                         Err(DBError::Serialize { msg }) => {
                             eprintln!("Send Error: {msg}");
@@ -229,8 +241,8 @@ impl Mem{
                     _ => ()
                     }
                 },
-                DBEvent::ExtWriteReq{shutdown} => {
-                    match self.req_arch_write(&ar_t, shutdown){
+                DBEvent::ExtWriteReq{purpose: write_for} => {
+                    match self.req_arch_write(&ar_t, write_for){
                         //retry here
                         Err(DBError::Send { msg }) => {
                             eprintln!("Send Error: {msg}");

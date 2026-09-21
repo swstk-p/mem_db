@@ -5,7 +5,7 @@ use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use crate::{
     file_handler::{FileHandler, FileHandlerError},
     file_op::{write_file, read_file, FileOpError},
-    mem::{DBEvent}
+    mem::{DBEvent, WriteFor, ReadFor}
 };
 
 pub enum ArchError{
@@ -14,8 +14,8 @@ pub enum ArchError{
 }
 
 pub enum ArchEvent{
-    ReadReq,
-    WriteReq{msg: String, shutdown:bool}
+    ReadReq{purpose: ReadFor},
+    WriteReq{msg: String, purpose:WriteFor}
 }
 pub struct ArchiveIO{
     sn_reader: FileHandler,
@@ -34,7 +34,7 @@ impl ArchiveIO{
         ArchiveIO{sn_reader, sn_writer, aof_fh}
     }
 
-    async fn write_snapshot(&self, buf:String, shutdown:bool, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
+    async fn write_snapshot(&self, buf:String, purpose:WriteFor, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
         let file = match self.sn_writer.get_handle().await {
             Ok(f) => f,
             // retry here
@@ -45,7 +45,7 @@ impl ArchiveIO{
 
         match write_file(file, buf).await{
             Ok(()) => {
-                if let Err(e) = tx.send(DBEvent::WriteRes{shutdown: shutdown}) {
+                if let Err(e) = tx.send(DBEvent::WriteRes{purpose}) {
                     // retry here
                     Err(ArchError::Write { msg: e.to_string() })
                 } else {
@@ -58,7 +58,7 @@ impl ArchiveIO{
         }
     }
 
-    async fn read_snapshot(&self, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
+    async fn read_snapshot(&self, tx: &UnboundedSender<DBEvent>, purpose: ReadFor) -> Result<(), ArchError>{
         let file = match self.sn_reader.get_handle().await {
             Ok(f) => f,
             Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Read { msg }),
@@ -69,7 +69,7 @@ impl ArchiveIO{
         match read_file(file).await{
             Ok(read_info) => {
                 if read_info.bytes > 0 {
-                    if let Err(e) = tx.send(DBEvent::ReadRes(read_info.result)) {
+                    if let Err(e) = tx.send(DBEvent::ReadRes{result: read_info.result, purpose}) {
                         // retry here
                         Err(ArchError::Read { msg: e.to_string() })
                     } else {
@@ -91,16 +91,16 @@ impl ArchiveIO{
             None => return
         };
          match e{
-                ArchEvent::ReadReq => {
-                    match self.read_snapshot(&t).await{
+                ArchEvent::ReadReq{purpose} => {
+                    match self.read_snapshot(&t, purpose).await{
                         Ok(()) => (),
                         // actually retry here, and communicate error to db upon retrial failure
                         Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
                         Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
                     }
                 },
-                ArchEvent::WriteReq{shutdown, msg} => {
-                    match self.write_snapshot(msg, shutdown, &t).await {
+                ArchEvent::WriteReq{msg, purpose} => {
+                    match self.write_snapshot(msg, purpose, &t).await {
                         Ok(()) => (),
                         // actually retry here, and communicate error to db upon retrial failure
                         Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
