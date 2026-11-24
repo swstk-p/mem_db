@@ -1,6 +1,6 @@
-use std::{env};
+use std::{collections::HashMap, env, fmt::format};
 
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
+use tokio::{fs::File, sync::mpsc::{UnboundedSender, WeakUnboundedSender}};
 
 use crate::{
     file_handler::{FileHandler, FileHandlerError},
@@ -11,31 +11,71 @@ use crate::{
 pub enum ArchError{
     Write{msg:String},
     Read{msg:String}
-}
+} 
 
 pub enum ArchEvent{
     ReadReq{purpose: ReadFor},
     WriteReq{msg: String, purpose:WriteFor}
 }
 pub struct ArchiveIO{
-    sn_reader: FileHandler,
-    sn_writer: FileHandler,
-    aof_fh:FileHandler,
+    sn_readers: Vec<FileHandler>,
+    sn_writers: Vec<FileHandler>,
+    aof_readers:Vec<FileHandler>,
+    aof_writers:Vec<FileHandler>,
+    app_time_reader:FileHandler,
+    app_time_writer:FileHandler,
+    sn_version_reader:FileHandler,
+    sn_version_writer:FileHandler,
+    max_slots:u8,
+    current_index:u8
 }
 
 impl ArchiveIO{
-    pub fn new()->ArchiveIO{
-        let file_path:String = env::var("archive_path").unwrap_or_else(|_| String::from("archive/snapshot.json"));
-        let sn_writer:FileHandler = FileHandler::new(&file_path, true, false, true, true);
-        let sn_reader:FileHandler = FileHandler::new(&file_path, false, true, false, false);
-        let file_path:String = env::var("aof_path").unwrap_or_else(|_| String::from("archive/aof.json"));
-        let aof_fh:FileHandler = FileHandler::new(&file_path, true, true, true, true);
-        
-        ArchiveIO{sn_reader, sn_writer, aof_fh}
+    pub async fn new()->ArchiveIO{
+        let mut max_slots:u8 = env::var("max_archive_slots").unwrap_or_else(|_| String::from("5")).parse().unwrap();
+        if max_slots < 3{
+            max_slots = 3;
+        } else if max_slots > 254 {
+            max_slots = 254;
+        }
+        // snapshot writers and readers
+        let dir:String = env::var("snapshots_dir").unwrap_or_else(|_| String::from("archive/snapshots/"));
+        let mut sn_readers:Vec<FileHandler> = Vec::new();
+        let mut sn_writers:Vec<FileHandler> = Vec::new();
+        for i in 0..max_slots{
+            let name:String = format!("{predir}00{index}", predir=dir, index=i);
+            let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
+            let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
+            sn_writers.push(writer);
+            sn_readers.push(reader);
+        }
+        // aof writers and readers
+        let dir:String = env::var("aof_dir").unwrap_or_else(|_| String::from("archive/aof/"));
+        let mut aof_readers:Vec<FileHandler> = Vec::new();
+        let mut aof_writers:Vec<FileHandler> = Vec::new();
+        for i in 0..max_slots{
+            let name:String = format!("{predir}00{index}", predir=dir, index=i);
+            let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
+            let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
+            aof_writers.push(writer);
+            aof_readers.push(reader);
+        }
+        // remaining file handlers
+        let path:String = env::var("runtime_info_path").unwrap_or_else(|_| String::from("archive/metadata/runtime_info.json"));
+        let app_time_reader:FileHandler = FileHandler::new(&path, false, true, false, false);
+        let app_time_writer:FileHandler = FileHandler::new(&path, true, false, true, true);
+        let path:String = env::var("metadata_path").unwrap_or_else(|_| String::from("archive/metadata/metadata.json"));
+        let sn_version_writer:FileHandler = FileHandler::new(&path, true, false, true, true);
+        let sn_version_reader:FileHandler = FileHandler::new(&path, false, true, false, false);
+
+        let mut a = ArchiveIO{sn_readers, sn_writers, aof_readers, aof_writers, app_time_reader, app_time_writer, sn_version_reader, sn_version_writer, max_slots, current_index:0};
+        a.calculate_latest_index(true);
+        a
     }
 
-    async fn write_snapshot(&self, buf:String, purpose:WriteFor, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
-        let file = match self.sn_writer.get_handle().await {
+    async fn write_snapshot(&mut self, buf:String, purpose:WriteFor, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
+        let write_index:u8 = (self.current_index + 1) % self.max_slots;
+        let file = match self.sn_writers[usize::from(write_index)].get_handle().await {
             Ok(f) => f,
             // retry here
             Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Write { msg }),
@@ -45,6 +85,7 @@ impl ArchiveIO{
 
         match write_file(file, buf).await{
             Ok(()) => {
+                self.current_index = write_index;
                 if let Err(e) = tx.send(DBEvent::WriteRes{purpose}) {
                     // retry here
                     Err(ArchError::Write { msg: e.to_string() })
@@ -59,7 +100,8 @@ impl ArchiveIO{
     }
 
     async fn read_snapshot(&self, tx: &UnboundedSender<DBEvent>, purpose: ReadFor) -> Result<(), ArchError>{
-        let file = match self.sn_reader.get_handle().await {
+        // calculate index here
+        let file = match self.sn_readers[usize::from(self.current_index)].get_handle().await {
             Ok(f) => f,
             Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Read { msg }),
             Err(FileHandlerError::FileAccess { msg }) => return Err(ArchError::Read { msg }),
@@ -85,7 +127,7 @@ impl ArchiveIO{
         }
     }
 
-    pub async fn run_service(&self, e:ArchEvent, tx: &WeakUnboundedSender<DBEvent>){
+    pub async fn run_service(&mut self, e:ArchEvent, tx: &WeakUnboundedSender<DBEvent>){
         let t:UnboundedSender<DBEvent> = match tx.upgrade(){
             Some(a) => a,
             None => return
@@ -108,5 +150,247 @@ impl ArchiveIO{
                     }
                 }
             }
+    }
+
+    async fn calculate_latest_index(&mut self, startup:bool){
+        if startup{
+            if self.is_previous_startup_good().await{
+                self.current_index = self.max_slots - 1;
+            } else {
+                match self.get_index_from_metadata().await {
+                    Some(i) => {
+                        self.current_index = i;
+                    },
+                    None => {
+                        self.current_index = self.max_slots - 1;
+                    }
+                }
+            }
+            match self.walk_to_get_latest_timestamp().await{
+                Some(i) => {
+                    self.current_index =  i;
+                },
+                None => ()
+            };
+        }
+    }
+
+    async fn is_previous_startup_good(&self)->bool{
+        let file = match self.app_time_reader.get_handle().await {
+            Ok(f) => f,
+            Err(FileHandlerError::CreateDir { msg: _ }) => return false,
+            Err(FileHandlerError::FileAccess { msg: _ }) => return false,
+            Err(FileHandlerError::FileNotFound { msg: _ }) => return false
+        };
+
+        let file_string:Result<String, ()>;
+
+        match read_file(file).await{
+            Ok(read_info) => {
+                if read_info.bytes > 0 {
+                    file_string = Ok(read_info.result);
+                    ()
+                } else {
+                    file_string = Err(());
+                }
+            },
+             // retry here
+            Err(FileOpError::Write { msg: _ }) => return false,
+            Err(FileOpError::Read { msg: _ }) => return false
+        };
+
+        match file_string{
+            Ok(str_data) => {
+                let v:HashMap<String, String> = match serde_json::from_str(&str_data){
+                    Ok(v) => v,
+                    Err(_e) => {
+                        return false;
+                    }
+                };
+
+                let prev_reindex_clean:bool = match v.get("clean_reindex"){
+                    Some(a) => match a.parse::<bool>(){
+                        Ok(v) => v,
+                        Err(_) => return false
+                    },
+                    None => return false
+                };
+
+                if !prev_reindex_clean{
+                    return false;
+                }
+                
+                let startup_time:i128 = match v.get("startup_time"){
+                    Some(a) => match a.parse(){
+                        Ok(v) => v,
+                        Err(_) => return false
+                    },
+                    None => return false
+                };
+                let shutdown_time:i128 = match v.get("shutdown_time"){
+                    Some(a) => match a.parse(){
+                        Ok(v) => v,
+                        Err(_) => return false
+                    }
+                    None => return false
+                };
+                if !(shutdown_time>startup_time){
+                    return false
+                }
+            },
+            Err(()) => {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    async fn get_index_from_metadata(&self) -> Option<u8>{
+        let file = match self.sn_version_reader.get_handle().await {
+            Ok(f) => f,
+            Err(FileHandlerError::CreateDir { msg: _ }) => return None,
+            Err(FileHandlerError::FileAccess { msg: _ }) => return None,
+            Err(FileHandlerError::FileNotFound { msg: _ }) => return None
+        };
+
+        let file_string:Result<String, ()>;
+
+        match read_file(file).await{
+            Ok(read_info) => {
+                if read_info.bytes > 0 {
+                    file_string = Ok(read_info.result);
+                    ()
+                } else {
+                    file_string = Err(());
+                }
+            },
+             // retry here
+            Err(FileOpError::Write { msg: _ }) => return None,
+            Err(FileOpError::Read { msg: _ }) => return None
+        };
+
+         match file_string{
+            Ok(str_data) => {
+                let v:HashMap<String, String> = match serde_json::from_str(&str_data){
+                    Ok(v) => v,
+                    Err(_e) => {
+                        return None;
+                    }
+                };
+                let index:u8 = match v.get("current_index"){
+                    Some(a) => {
+                        match a.parse(){
+                            Ok(v) => v,
+                            Err(_) => return None
+                        }
+                    },
+                    None => return None
+                };
+                if index >= self.max_slots {
+                    None
+                } else {
+                    Some(index)
+                }
+            },
+            Err(()) => {
+                return None;
+            }
+        }
+    }
+
+    async fn walk_to_get_latest_timestamp(&self)->Option<u8>{
+        let mut i:u8 = self.max_slots;
+
+        loop{
+            let prev_index:usize = usize::from((self.current_index + i - 1) % self.max_slots);
+            let next_index:usize = usize::from((self.current_index + i + 1) % self.max_slots);
+            let current_index:usize = usize::from((self.current_index + i) % self.max_slots);
+            let prev_file = match self.sn_readers[prev_index].get_handle().await {
+                Ok(f) => f,
+                Err(FileHandlerError::CreateDir { msg: _ }) => return None,
+                Err(FileHandlerError::FileAccess { msg: _ }) => return None,
+                Err(FileHandlerError::FileNotFound { msg: _ }) => return None
+            };
+            let next_file = match self.sn_readers[next_index].get_handle().await {
+                Ok(f) => f,
+                Err(FileHandlerError::CreateDir { msg: _ }) => return None,
+                Err(FileHandlerError::FileAccess { msg: _ }) => return None,
+                Err(FileHandlerError::FileNotFound { msg: _ }) => return None
+            };
+            let current_file = match self.sn_readers[current_index].get_handle().await {
+                Ok(f) => f,
+                Err(FileHandlerError::CreateDir { msg: _ }) => return None,
+                Err(FileHandlerError::FileAccess { msg: _ }) => return None,
+                Err(FileHandlerError::FileNotFound { msg: _ }) => return None
+            };
+            let prev_timestamp:Option<i64> = self.get_snapshot_timestamp(prev_file).await;
+            let prev_timestamp:i64 = match prev_timestamp{
+                Some(i) => i,
+                None => return None
+            };
+            let next_timestamp:Option<i64> = self.get_snapshot_timestamp(next_file).await;
+            let next_timestamp:i64 = match next_timestamp{
+                Some(i) => i,
+                None => return None
+            };
+            let current_timestamp:Option<i64> = self.get_snapshot_timestamp(current_file).await;
+            let current_timestamp:i64 = match current_timestamp{
+                    Some(i) => i,
+                    None => return None
+            };
+            if current_timestamp>prev_timestamp && current_timestamp>next_timestamp{
+                match u8::try_from(current_index){
+                    Ok(v) => return Some(v),
+                    Err(_) => return None
+                };
+            } else if prev_timestamp > current_timestamp && i > 0{
+                i = i - 1;
+            } else if prev_timestamp > current_timestamp {
+                i = self.max_slots - 1;
+            } else  {
+                i = (i + 1) % self.max_slots;
+            }
+        };
+    }
+
+    async fn get_snapshot_timestamp(&self, file:File)->Option<i64>{
+        let file_string:Result<String, ()>;
+        match read_file(file).await{
+                Ok(read_info) => {
+                    if read_info.bytes > 0 {
+                        file_string = Ok(read_info.result);
+                        ()
+                    } else {
+                        file_string = Err(());
+                    }
+                },
+                // retry here
+                Err(FileOpError::Write { msg: _ }) => return None,
+                Err(FileOpError::Read { msg: _ }) => return None
+            };
+            match file_string{
+                Ok(str_data) => {
+                    let v:HashMap<String, String> = match serde_json::from_str(&str_data){
+                        Ok(v) => v,
+                        Err(_e) => {
+                            return None;
+                        }
+                    };
+                    let timestamp:i64 = match v.get("timestamp"){
+                        Some(a) => {
+                            match a.parse(){
+                                Ok(v) => v,
+                                Err(_) => return None
+                            }
+                        }
+                        None => return None
+                    };
+                    return Some(timestamp);
+                },
+                Err(()) => {
+                    return None;
+                }
+            };
     }
 }
