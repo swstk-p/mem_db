@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, time::{SystemTime}};
+use std::env;
 use tokio::{sync::mpsc::{WeakUnboundedSender, UnboundedSender}, time::{interval, Duration}};
 use tokio_stream::{wrappers::IntervalStream};
 
@@ -6,11 +6,6 @@ use crate::task_manager::TaskEvent;
 
 pub struct AutomaticPersistence{
     interval_secs: u64,
-}
-
-struct Snapshot{
-    data: HashMap<String, String>,
-    timestamp: SystemTime
 }
 
 impl AutomaticPersistence{

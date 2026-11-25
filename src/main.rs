@@ -14,6 +14,6 @@ use task_manager::{TaskManager, TaskEvent};
 
 #[tokio::main(flavor="current_thread")]
 async fn main(){
-    let mut task_manager:TaskManager = TaskManager::new();
+    let mut task_manager:TaskManager = TaskManager::new().await;
     task_manager.start_services().await;
 }

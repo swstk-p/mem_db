@@ -1,22 +1,39 @@
-use std::{collections::HashMap, env, fmt::format};
+use std::{collections::HashMap, env, fmt::format, time::{Duration, SystemTime, UNIX_EPOCH}};
+use serde::{Serialize, Deserialize};
 
 use tokio::{fs::File, sync::mpsc::{UnboundedSender, WeakUnboundedSender}};
 
 use crate::{
-    file_handler::{FileHandler, FileHandlerError},
-    file_op::{write_file, read_file, FileOpError},
-    mem::{DBEvent, WriteFor, ReadFor}
+    file_handler::{FileHandler, FileHandlerError}, file_op::{FileOpError, read_file, write_file}, mem::{DBEvent, ReadFor, WriteFor}
 };
 
 pub enum ArchError{
     Write{msg:String},
-    Read{msg:String}
+    Read{msg:String},
+    Serialize{msg:String}
 } 
 
 pub enum ArchEvent{
     ReadReq{purpose: ReadFor},
-    WriteReq{msg: String, purpose:WriteFor}
+    WriteReq{msg: HashMap<String, String>, purpose:WriteFor}
 }
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot{
+    data: HashMap<String, String>,
+    timestamp: u128
+}
+#[derive(Serialize, Deserialize)]
+struct AppLifeCycle{
+    startup_time:u128,
+    shutdown_time:u128,
+    clean_reindex:bool
+}
+#[derive(Serialize, Deserialize)]
+struct VersionMetadata{
+    current_index:u8
+}
+
 pub struct ArchiveIO{
     sn_readers: Vec<FileHandler>,
     sn_writers: Vec<FileHandler>,
@@ -69,12 +86,20 @@ impl ArchiveIO{
         let sn_version_reader:FileHandler = FileHandler::new(&path, false, true, false, false);
 
         let mut a = ArchiveIO{sn_readers, sn_writers, aof_readers, aof_writers, app_time_reader, app_time_writer, sn_version_reader, sn_version_writer, max_slots, current_index:0};
-        a.calculate_latest_index(true);
+        a.calculate_latest_index(true).await;
         a
     }
 
-    async fn write_snapshot(&mut self, buf:String, purpose:WriteFor, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
+    async fn write_snapshot(&mut self, buf:HashMap<String, String>, purpose:WriteFor, tx: &UnboundedSender<DBEvent>) -> Result<(), ArchError>{
         let write_index:u8 = (self.current_index + 1) % self.max_slots;
+        let timestamp:Duration = SystemTime::now().duration_since(UNIX_EPOCH).expect("Time went backwards");
+        let write_snapshot:Snapshot = Snapshot{data:buf, timestamp: timestamp.as_millis()};
+        let ser_data:String = match serde_json::to_string(&write_snapshot){
+            Ok(msg)=> {
+                msg
+            },
+            Err(err)=> return Err(ArchError::Serialize { msg: err.to_string() })
+        };
         let file = match self.sn_writers[usize::from(write_index)].get_handle().await {
             Ok(f) => f,
             // retry here
@@ -83,9 +108,13 @@ impl ArchiveIO{
             Err(FileHandlerError::FileNotFound { msg }) => return Err(ArchError::Write { msg })
         };
 
-        match write_file(file, buf).await{
+        match write_file(file, ser_data).await{
             Ok(()) => {
                 self.current_index = write_index;
+                match self.write_version_metadata().await{
+                    Ok(()) => (),
+                    Err(_) => ()
+                }
                 if let Err(e) = tx.send(DBEvent::WriteRes{purpose}) {
                     // retry here
                     Err(ArchError::Write { msg: e.to_string() })
@@ -93,6 +122,29 @@ impl ArchiveIO{
                     Ok(())
                 }
             },
+            // retry here
+            Err(FileOpError::Write { msg }) => Err(ArchError::Write { msg }),
+            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg })
+        }
+    }
+
+    async fn write_version_metadata(&self) -> Result<(), ArchError>{
+        let file = match self.sn_version_writer.get_handle().await {
+            Ok(f) => f,
+            // retry here
+            Err(FileHandlerError::CreateDir { msg }) => return Err(ArchError::Write { msg }),
+            Err(FileHandlerError::FileAccess { msg }) => return Err(ArchError::Write { msg }),
+            Err(FileHandlerError::FileNotFound { msg }) => return Err(ArchError::Write { msg })
+        };
+        let v_metadata:VersionMetadata = VersionMetadata { current_index: self.current_index };
+        let ser_data:String = match serde_json::to_string(&v_metadata){
+            Ok(msg)=> {
+                msg
+            },
+            Err(err)=> return Err(ArchError::Serialize { msg: err.to_string() })
+        };
+         match write_file(file, ser_data).await{
+            Ok(()) => Ok(()),
             // retry here
             Err(FileOpError::Write { msg }) => Err(ArchError::Write { msg }),
             Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg })
@@ -111,7 +163,13 @@ impl ArchiveIO{
         match read_file(file).await{
             Ok(read_info) => {
                 if read_info.bytes > 0 {
-                    if let Err(e) = tx.send(DBEvent::ReadRes{result: read_info.result, purpose}) {
+                    let read_snapshot:Snapshot = match serde_json::from_str(&read_info.result){
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(ArchError::Serialize { msg: e.to_string() });
+                        }
+                    };
+                    if let Err(e) = tx.send(DBEvent::ReadRes{result: read_snapshot.data, purpose}) {
                         // retry here
                         Err(ArchError::Read { msg: e.to_string() })
                     } else {
@@ -139,14 +197,16 @@ impl ArchiveIO{
                         // actually retry here, and communicate error to db upon retrial failure
                         Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
                         Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
+                        Err(ArchError::Serialize{msg}) => {eprintln!("Unable to perform snapshot read due to serialize error: {msg}");}
                     }
                 },
                 ArchEvent::WriteReq{msg, purpose} => {
                     match self.write_snapshot(msg, purpose, &t).await {
                         Ok(()) => (),
                         // actually retry here, and communicate error to db upon retrial failure
-                        Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
-                        Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot read due to error: {msg}");}
+                        Err(ArchError::Read { msg }) => {eprintln!("Unable to perform snapshot write due to error: {msg}");}
+                        Err(ArchError::Write { msg }) => {eprintln!("Unable to perform snapshot write due to error: {msg}");}
+                        Err(ArchError::Serialize{msg}) => {eprintln!("Unable to perform snapshot write due to serialize error: {msg}");}
                     }
                 }
             }
@@ -201,39 +261,21 @@ impl ArchiveIO{
 
         match file_string{
             Ok(str_data) => {
-                let v:HashMap<String, String> = match serde_json::from_str(&str_data){
+                let v:AppLifeCycle = match serde_json::from_str(&str_data){
                     Ok(v) => v,
                     Err(_e) => {
                         return false;
                     }
                 };
 
-                let prev_reindex_clean:bool = match v.get("clean_reindex"){
-                    Some(a) => match a.parse::<bool>(){
-                        Ok(v) => v,
-                        Err(_) => return false
-                    },
-                    None => return false
-                };
+                let prev_reindex_clean:bool = v.clean_reindex;
 
                 if !prev_reindex_clean{
                     return false;
                 }
-                
-                let startup_time:i128 = match v.get("startup_time"){
-                    Some(a) => match a.parse(){
-                        Ok(v) => v,
-                        Err(_) => return false
-                    },
-                    None => return false
-                };
-                let shutdown_time:i128 = match v.get("shutdown_time"){
-                    Some(a) => match a.parse(){
-                        Ok(v) => v,
-                        Err(_) => return false
-                    }
-                    None => return false
-                };
+
+                let startup_time:u128 = v.startup_time;
+                let shutdown_time:u128 = v.shutdown_time;
                 if !(shutdown_time>startup_time){
                     return false
                 }
@@ -242,7 +284,6 @@ impl ArchiveIO{
                 return false;
             }
         }
-
         true
     }
 
@@ -324,18 +365,18 @@ impl ArchiveIO{
                 Err(FileHandlerError::FileAccess { msg: _ }) => return None,
                 Err(FileHandlerError::FileNotFound { msg: _ }) => return None
             };
-            let prev_timestamp:Option<i64> = self.get_snapshot_timestamp(prev_file).await;
-            let prev_timestamp:i64 = match prev_timestamp{
+            let prev_timestamp:Option<u128> = self.get_snapshot_timestamp(prev_file).await;
+            let prev_timestamp:u128 = match prev_timestamp{
                 Some(i) => i,
                 None => return None
             };
-            let next_timestamp:Option<i64> = self.get_snapshot_timestamp(next_file).await;
-            let next_timestamp:i64 = match next_timestamp{
+            let next_timestamp:Option<u128> = self.get_snapshot_timestamp(next_file).await;
+            let next_timestamp:u128 = match next_timestamp{
                 Some(i) => i,
                 None => return None
             };
-            let current_timestamp:Option<i64> = self.get_snapshot_timestamp(current_file).await;
-            let current_timestamp:i64 = match current_timestamp{
+            let current_timestamp:Option<u128> = self.get_snapshot_timestamp(current_file).await;
+            let current_timestamp:u128 = match current_timestamp{
                     Some(i) => i,
                     None => return None
             };
@@ -354,7 +395,7 @@ impl ArchiveIO{
         };
     }
 
-    async fn get_snapshot_timestamp(&self, file:File)->Option<i64>{
+    async fn get_snapshot_timestamp(&self, file:File)->Option<u128>{
         let file_string:Result<String, ()>;
         match read_file(file).await{
                 Ok(read_info) => {
@@ -377,7 +418,7 @@ impl ArchiveIO{
                             return None;
                         }
                     };
-                    let timestamp:i64 = match v.get("timestamp"){
+                    let timestamp:u128 = match v.get("timestamp"){
                         Some(a) => {
                             match a.parse(){
                                 Ok(v) => v,
@@ -392,5 +433,72 @@ impl ArchiveIO{
                     return None;
                 }
             };
+    }
+
+    pub async fn set_app_lifecycle(&self, shutdown:bool)->Result<(), String>{
+        let file = match self.app_time_reader.get_handle().await {
+            Ok(f) => f,
+            Err(FileHandlerError::CreateDir { msg}) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileHandlerError::FileAccess { msg}) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileHandlerError::FileNotFound { msg}) => return Err(format!("Unable to set app timestamp due to error: {msg}"))
+        };
+
+        let file_string:Result<String, ()>;
+
+        match read_file(file).await{
+            Ok(read_info) => {
+                if read_info.bytes > 0 {
+                    file_string = Ok(read_info.result);
+                    ()
+                } else {
+                    file_string = Err(());
+                }
+            },
+             // retry here
+            Err(FileOpError::Write { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileOpError::Read { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}"))
+        };
+
+        let mut app_life_cycle:AppLifeCycle = match file_string{
+            Ok(str_data) => {
+                match serde_json::from_str(&str_data){
+                    Ok(a) => a,
+                    Err(e) => {
+                        AppLifeCycle { startup_time: 0, shutdown_time: 0, clean_reindex: false }
+                    }
+                }
+            },
+            Err(e) => {
+                AppLifeCycle { startup_time: 0, shutdown_time: 0, clean_reindex: false }
+            }
+        };
+        let timestamp:Duration = SystemTime::now().duration_since(UNIX_EPOCH).expect("Time went backwards");
+        if(shutdown){
+            app_life_cycle.shutdown_time = timestamp.as_millis();
+            app_life_cycle.clean_reindex = true;
+        } else {
+            app_life_cycle.startup_time = timestamp.as_millis();
+            app_life_cycle.clean_reindex = false;
+        };
+        
+        let file = match self.app_time_writer.get_handle().await {
+            Ok(f) => f,
+            // retry here
+            Err(FileHandlerError::CreateDir { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileHandlerError::FileAccess { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileHandlerError::FileNotFound { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}"))
+        };
+        let ser_data:String = match serde_json::to_string(&app_life_cycle){
+            Ok(msg)=> {
+                msg
+            },
+            Err(err)=> return Err(format!("Unable to set app timestamp due to error: {err}"))
+        };
+         match write_file(file, ser_data).await{
+            Ok(()) => Ok(()),
+            // retry here
+            Err(FileOpError::Write { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileOpError::Read { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}"))
+        }
     }
 }

@@ -29,7 +29,7 @@ pub enum DBError{
 pub enum DBEvent{
     Exec(Command),
     WriteRes{purpose: WriteFor},
-    ReadRes{result:String, purpose: ReadFor},
+    ReadRes{result:HashMap<String, String>, purpose: ReadFor},
     ExtWriteReq{purpose: WriteFor}
 }
 #[derive(Serialize, Deserialize)]
@@ -129,13 +129,7 @@ impl Mem{
     }
 
     fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, purpose:WriteFor) -> Result<(), DBError>{
-        let ser_data:String = match self.get_ser_data(){
-            Ok(d) => d,
-            Err(e) => {
-                return Err(e);
-            }
-        };
-        if let Err(e) = tx.send(ArchEvent::WriteReq{msg:ser_data, purpose}){
+        if let Err(e) = tx.send(ArchEvent::WriteReq{msg:self.map.clone(), purpose}){
             Err(DBError::Send { msg: e.to_string() })
         } else {
             Ok(())
@@ -151,13 +145,8 @@ impl Mem{
         }
     }
 
-    fn load_into_mem(&mut self, str_data:String, purpose:ReadFor, ttx: &UnboundedSender<TaskEvent>) -> Result<(), DBError>{
-        self.map = match serde_json::from_str(&str_data){
-            Ok(v) => v,
-            Err(e) => {
-                return Err(DBError::Serialize { msg: e.to_string() });
-            }
-        };
+    fn load_into_mem(&mut self, data:HashMap<String, String>, purpose:ReadFor, ttx: &UnboundedSender<TaskEvent>) -> Result<(), DBError>{
+        self.map = data;
         match purpose{
             ReadFor::InitialLoad => {
                 if let Err(e) = ttx.send(TaskEvent::InitialLoadComplete){

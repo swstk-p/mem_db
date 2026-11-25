@@ -45,10 +45,10 @@ pub struct TaskManager{
 }
 
 impl Components{
-    fn new(s: &mut Senders)->Self{
+    async fn new(s: &mut Senders)->Self{
         println!("initializing archive interface...");
         // create arch_iso
-        let arch_io:ArchiveIO = ArchiveIO::new();
+        let arch_io:ArchiveIO = ArchiveIO::new().await;
 
         println!("initializing db...");
         // create db instance
@@ -117,7 +117,7 @@ impl Spawner{
         })
     }
 
-    pub fn start_arch_channel(arch_io:ArchiveIO, senders:&mut Senders, mut rx: UnboundedReceiver<ArchEvent>) -> task::JoinHandle<()>{
+    pub fn start_arch_channel(mut arch_io:ArchiveIO, senders:&mut Senders, mut rx: UnboundedReceiver<ArchEvent>) -> task::JoinHandle<()>{
         let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
 
         tokio::spawn(async move{
@@ -156,7 +156,7 @@ impl Spawner{
 }
 
 impl TaskManager{
-    pub fn new()->Self{
+    pub async fn new()->Self{
         let (user_input_tx, user_input_rx) = mpsc::unbounded_channel::<UserInputEvent>();
         let (arch_io_tx, arch_io_rx) = mpsc::unbounded_channel::<ArchEvent>();
         let (db_tx, db_rx) = mpsc::unbounded_channel::<DBEvent>();
@@ -164,7 +164,7 @@ impl TaskManager{
 
         let mut senders:Senders = Senders { user_input_tx, db_tx, arch_io_tx, tx: task_tx };
         let receivers: Receivers = Receivers { user_input_rx, db_rx, arch_io_rx, rx: task_rx };
-        let components: Components = Components::new(&mut senders);
+        let components: Components = Components::new(&mut senders).await;
 
         TaskManager {senders: Some(senders), receivers: Some(receivers), components: Some(components)}
     }
@@ -172,6 +172,10 @@ impl TaskManager{
     pub async fn start_services(&mut self){
         let Receivers { user_input_rx, db_rx, arch_io_rx, rx } = self.receivers.take().unwrap();
         let Components { user_input, db, arch_io } = self.components.take().unwrap();
+        match arch_io.set_app_lifecycle(false).await{
+            Ok(()) => (),
+            Err(e) => {eprintln!("{e}");}
+        };
 
         let arch_handle:JoinHandle<()> = Spawner::start_arch_channel(arch_io, &mut self.senders.as_mut().unwrap(), arch_io_rx);
         let db_handle:JoinHandle<()> = Spawner::start_db_channel(db, &mut self.senders.as_mut().unwrap(), db_rx);
