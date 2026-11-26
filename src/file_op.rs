@@ -1,10 +1,11 @@
 use tokio::{
-    fs::File, io::{AsyncReadExt, AsyncWriteExt}
+    fs::{self, File}, io::{AsyncReadExt, AsyncWriteExt}
 };
 
 pub enum FileOpError{
     Write{msg:String},
-    Read{msg:String}
+    Read{msg:String},
+    Rename{msg:String}
 }
 
 pub struct FileReadInfo{
@@ -26,6 +27,13 @@ pub async fn read_file(mut file:File) -> Result<FileReadInfo, FileOpError>{
             Ok(FileReadInfo{result: buf, bytes: s})
         },
         Err(e) => Err(FileOpError::Read{msg:format!("Unable to read to string due to error: {}", e)})
+    }
+}
+
+pub async fn rename_file(old_file_name:String, new_file_name:String) -> Result<(), FileOpError>{
+    match fs::rename(old_file_name, new_file_name).await {
+        Ok(_a) => Ok(()),
+        Err(e) => Err(FileOpError::Rename { msg: format!("Unable to rename file due to error: {}", e) })
     }
 }
 

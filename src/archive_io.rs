@@ -1,10 +1,10 @@
-use std::{collections::HashMap, env, fmt::format, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, env, time::{Duration, SystemTime, UNIX_EPOCH}};
 use serde::{Serialize, Deserialize};
 
 use tokio::{fs::File, sync::mpsc::{UnboundedSender, WeakUnboundedSender}};
 
 use crate::{
-    file_handler::{FileHandler, FileHandlerError}, file_op::{FileOpError, read_file, write_file}, mem::{DBEvent, ReadFor, WriteFor}
+    file_handler::{FileHandler, FileHandlerError}, file_op::{FileOpError, read_file, write_file, rename_file}, mem::{DBEvent, ReadFor, WriteFor}
 };
 
 pub enum ArchError{
@@ -49,7 +49,7 @@ pub struct ArchiveIO{
 
 impl ArchiveIO{
     pub async fn new()->ArchiveIO{
-        let mut max_slots:u8 = env::var("max_archive_slots").unwrap_or_else(|_| String::from("5")).parse().unwrap();
+        let mut max_slots:u8 = env::var("max_archive_slots").unwrap_or_else(|_| String::from("3")).parse().unwrap();
         if max_slots < 3{
             max_slots = 3;
         } else if max_slots > 254 {
@@ -60,7 +60,7 @@ impl ArchiveIO{
         let mut sn_readers:Vec<FileHandler> = Vec::new();
         let mut sn_writers:Vec<FileHandler> = Vec::new();
         for i in 0..max_slots{
-            let name:String = format!("{predir}00{index}", predir=dir, index=i);
+            let name:String = format!("{predir}00{index}.json", predir=dir, index=i);
             let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
             let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
             sn_writers.push(writer);
@@ -71,7 +71,7 @@ impl ArchiveIO{
         let mut aof_readers:Vec<FileHandler> = Vec::new();
         let mut aof_writers:Vec<FileHandler> = Vec::new();
         for i in 0..max_slots{
-            let name:String = format!("{predir}00{index}", predir=dir, index=i);
+            let name:String = format!("{predir}00{index}.json", predir=dir, index=i);
             let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
             let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
             aof_writers.push(writer);
@@ -115,6 +115,26 @@ impl ArchiveIO{
                     Ok(()) => (),
                     Err(_) => ()
                 }
+                match purpose{
+                    WriteFor::Shutdown => {
+                        match self.perform_shutdown_snapshot_reindex().await{
+                            Ok(()) => {
+                                self.current_index = self.max_slots - 1;
+                                match self.write_version_metadata().await{
+                                    Ok(()) => (),
+                                    Err(_) => ()
+                                }
+                            },
+                            Err(e) => {eprint!("{e}");}
+                        };
+                        match self.set_app_lifecycle(true).await{
+                            Ok(()) => (),
+                            Err(e) => {eprint!("{e}");}
+                        };
+                        self.current_index = self.max_slots - 1;
+                    },
+                    _ => ()
+                };
                 if let Err(e) = tx.send(DBEvent::WriteRes{purpose}) {
                     // retry here
                     Err(ArchError::Write { msg: e.to_string() })
@@ -124,7 +144,8 @@ impl ArchiveIO{
             },
             // retry here
             Err(FileOpError::Write { msg }) => Err(ArchError::Write { msg }),
-            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg })
+            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg }),
+            Err(FileOpError::Rename { msg }) => Err(ArchError::Read { msg })
         }
     }
 
@@ -147,7 +168,8 @@ impl ArchiveIO{
             Ok(()) => Ok(()),
             // retry here
             Err(FileOpError::Write { msg }) => Err(ArchError::Write { msg }),
-            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg })
+            Err(FileOpError::Read { msg }) => Err(ArchError::Write { msg }),
+            Err(FileOpError::Rename { msg }) => Err(ArchError::Read { msg }),
         }
     }
 
@@ -162,28 +184,32 @@ impl ArchiveIO{
 
         match read_file(file).await{
             Ok(read_info) => {
+                let read_snapshot:Snapshot;
                 if read_info.bytes > 0 {
-                    let read_snapshot:Snapshot = match serde_json::from_str(&read_info.result){
+                    read_snapshot = match serde_json::from_str(&read_info.result){
                         Ok(v) => v,
                         Err(e) => {
                             return Err(ArchError::Serialize { msg: e.to_string() });
                         }
-                    };
-                    if let Err(e) = tx.send(DBEvent::ReadRes{result: read_snapshot.data, purpose}) {
-                        // retry here
-                        Err(ArchError::Read { msg: e.to_string() })
-                    } else {
-                        Ok(())
-                    }   
+                    }
                 } else {
-                    Err(ArchError::Read{msg: format!("No data found in snapshot file to load.")})
+                    read_snapshot = Snapshot { data: HashMap::new(), timestamp: 0 };
                 }
-            },
-             // retry here
+                if let Err(e) = tx.send(DBEvent::ReadRes{result: read_snapshot.data, purpose}) {
+                    // retry here
+                    Err(ArchError::Read { msg: e.to_string() })
+                } else {
+                    Ok(())
+                }
+            }
+        ,
+            // retry here
             Err(FileOpError::Write { msg }) => Err(ArchError::Read { msg }),
-            Err(FileOpError::Read { msg }) => Err(ArchError::Read { msg })
+            Err(FileOpError::Read { msg }) => Err(ArchError::Read { msg }),
+            Err(FileOpError::Rename { msg }) => Err(ArchError::Read { msg }),
         }
     }
+    
 
     pub async fn run_service(&mut self, e:ArchEvent, tx: &WeakUnboundedSender<DBEvent>){
         let t:UnboundedSender<DBEvent> = match tx.upgrade(){
@@ -256,7 +282,8 @@ impl ArchiveIO{
             },
              // retry here
             Err(FileOpError::Write { msg: _ }) => return false,
-            Err(FileOpError::Read { msg: _ }) => return false
+            Err(FileOpError::Read { msg: _ }) => return false,
+            Err(FileOpError::Rename { msg }) => return false
         };
 
         match file_string{
@@ -308,7 +335,8 @@ impl ArchiveIO{
             },
              // retry here
             Err(FileOpError::Write { msg: _ }) => return None,
-            Err(FileOpError::Read { msg: _ }) => return None
+            Err(FileOpError::Read { msg: _ }) => return None,
+            Err(FileOpError::Rename { msg }) => return None
         };
 
          match file_string{
@@ -408,25 +436,18 @@ impl ArchiveIO{
                 },
                 // retry here
                 Err(FileOpError::Write { msg: _ }) => return None,
-                Err(FileOpError::Read { msg: _ }) => return None
+                Err(FileOpError::Read { msg: _ }) => return None,
+                Err(FileOpError::Rename { msg: _ }) => return None
             };
             match file_string{
                 Ok(str_data) => {
-                    let v:HashMap<String, String> = match serde_json::from_str(&str_data){
+                    let v:Snapshot = match serde_json::from_str(&str_data){
                         Ok(v) => v,
                         Err(_e) => {
-                            return None;
+                            Snapshot { data: HashMap::new(), timestamp: 0 }
                         }
                     };
-                    let timestamp:u128 = match v.get("timestamp"){
-                        Some(a) => {
-                            match a.parse(){
-                                Ok(v) => v,
-                                Err(_) => return None
-                            }
-                        }
-                        None => return None
-                    };
+                    let timestamp:u128 = v.timestamp;
                     return Some(timestamp);
                 },
                 Err(()) => {
@@ -456,7 +477,8 @@ impl ArchiveIO{
             },
              // retry here
             Err(FileOpError::Write { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
-            Err(FileOpError::Read { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}"))
+            Err(FileOpError::Read { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileOpError::Rename { msg }) => return Err(format!("Unable to set app timestamp due to error: {msg}"))
         };
 
         let mut app_life_cycle:AppLifeCycle = match file_string{
@@ -498,7 +520,61 @@ impl ArchiveIO{
             Ok(()) => Ok(()),
             // retry here
             Err(FileOpError::Write { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}")),
-            Err(FileOpError::Read { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}"))
+            Err(FileOpError::Read { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}")),
+            Err(FileOpError::Rename { msg }) => Err(format!("Unable to set app timestamp due to error: {msg}"))
+            
+        }
+    }
+
+    async fn perform_shutdown_snapshot_reindex(&self)->Result<(), String>{
+        let reindex_offset:u8 = (self.max_slots - 1) - self.current_index;
+        if reindex_offset==0{
+            return Ok(());
+        };
+        let mut total_success:bool = true;
+        let dir:String = env::var("snapshots_dir").unwrap_or_else(|_| String::from("archive/snapshots/"));
+        for i in 0..self.max_slots{
+            let old_name:String = format!("{predir}00{index}.json", predir=dir, index=i);
+            let new_name:String = format!("{predir}00{index}temp.json", predir=dir, index=(i+reindex_offset)%self.max_slots);
+            match rename_file(old_name, new_name).await{
+                Ok(_a) => (),
+                Err(FileOpError::Write { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                },
+                Err(FileOpError::Read { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                },
+                Err(FileOpError::Rename { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                }
+            }
+        }
+        for i in 0..self.max_slots{
+            let old_name:String = format!("{predir}00{index}temp.json", predir=dir, index=i);
+            let new_name:String = format!("{predir}00{index}.json", predir=dir, index=i);
+            match rename_file(old_name, new_name).await{
+                Ok(_a) => (),
+                Err(FileOpError::Write { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                },
+                Err(FileOpError::Read { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                },
+                Err(FileOpError::Rename { msg }) => {
+                    eprintln!("Error during shutdown reindex operation: {msg}");
+                    total_success = false;
+                }
+            }
+        }
+        if total_success{
+            Ok(())
+        } else {
+            Err(format!("File reindex operation failed."))
         }
     }
 }
