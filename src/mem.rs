@@ -136,14 +136,14 @@ impl Mem{
         }
     }
 
-    fn get_ser_data(&self) -> Result<String, DBError>{
-        match serde_json::to_string(&self.map){
-            Ok(msg)=> {
-                Ok(msg)
-            },
-            Err(err)=> Err(DBError::Serialize { msg: err.to_string() })
-        }
-    }
+    // fn get_ser_data(&self) -> Result<String, DBError>{
+    //     match serde_json::to_string(&self.map){
+    //         Ok(msg)=> {
+    //             Ok(msg)
+    //         },
+    //         Err(err)=> Err(DBError::Serialize { msg: err.to_string() })
+    //     }
+    // }
 
     fn load_into_mem(&mut self, data:HashMap<String, String>, purpose:ReadFor, ttx: &UnboundedSender<TaskEvent>) -> Result<(), DBError>{
         self.map = data;

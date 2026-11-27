@@ -15,7 +15,12 @@ impl AutomaticPersistence{
                 eprintln!("Unable to setup periodic persistence service while configuring from the env due to error: {e}\nSetting to default interval of 10 seconds");
                 10
             },
-            Ok(i) => i
+            Ok(i) => {
+                if i==0{
+                    eprintln!("Unable to set automatic snapshot interval as 0 seconds. Using the fallback of 10 seconds instead.")
+                }
+                i
+            }
         };
         AutomaticPersistence { interval_secs }
     }
