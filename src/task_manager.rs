@@ -1,7 +1,7 @@
-use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join};
+use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join, select};
 use tokio_stream::{StreamExt, wrappers::IntervalStream};
 
-use crate::{archive_io::{ArchEvent, ArchiveIO}, automatic_persistence::AutomaticPersistence, mem::{DBEvent, Mem, WriteFor}, task_manager::TaskEvent::{BeginShutdown, PeriodicSnapshot, SafeShutdown}, user_input::{UserInput, UserInputEvent}};
+use crate::{archive_io::{ArchEvent, ArchiveIO}, automatic_persistence::AutomaticPersistence, mem::{DBEvent, Mem, WriteFor}, task_manager::TaskEvent::{BeginShutdown, PeriodicSnapshot, SafeShutdown}, user_input::{UserInput, UserInputEvent}, server::{Server, ServerEvent}};
 
 pub enum TaskEvent{
     BeginShutdown,
@@ -14,6 +14,7 @@ struct Senders{
     user_input_tx: UnboundedSender<UserInputEvent>,
     pub db_tx: UnboundedSender<DBEvent>,
     arch_io_tx: UnboundedSender<ArchEvent>,
+    net_tx: UnboundedSender<ServerEvent>,
     tx: UnboundedSender<TaskEvent>,
 }
 
@@ -28,6 +29,7 @@ struct Components{
     user_input:UserInput,
     db: Mem,
     arch_io: ArchiveIO,
+    server:Server
 }
 
 struct Protocol{
@@ -45,7 +47,7 @@ pub struct TaskManager{
 }
 
 impl Components{
-    async fn new(s: &mut Senders)->Self{
+    async fn new(s: &mut Senders, net_rx: UnboundedReceiver<ServerEvent>)->Self{
         println!("initializing archive interface...");
         // create arch_iso
         let arch_io:ArchiveIO = ArchiveIO::new().await;
@@ -58,7 +60,17 @@ impl Components{
         println!("Initializing user input...");
         let user_input:UserInput = UserInput::new(s.user_input_tx.downgrade(), s.user_input_tx.downgrade());
 
-        Components{user_input, db, arch_io}
+        //initialize network server
+        println!("Initializing network server...");
+        let server:Server = match Server::new(net_rx).await{
+            Ok(s) => s,
+            Err(e) => {
+                eprint!("{e}");
+                panic!();
+            }
+        };
+
+        Components{user_input, db, arch_io, server}
     }
 }
 
@@ -88,9 +100,12 @@ impl Protocol{
                 }
             },
             BeginShutdown => {
+                if let Err(e) = &self.txs.as_ref().unwrap().net_tx.send(ServerEvent::Shutdown){
+                    eprintln!("Error in Network Shutdown protocol: {e}");
+                }
                 if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { purpose: WriteFor::Shutdown }){
                     eprintln!("Error in Shutdown protocol: {e}");
-                }
+                };
             },
             PeriodicSnapshot => {
                 if let Err(e) = &self.txs.as_ref().unwrap().db_tx.send(DBEvent::ExtWriteReq { purpose: WriteFor::PeriodicPersistence }){
@@ -138,6 +153,27 @@ impl Spawner{
         })
     }
 
+    pub fn start_server_channel(mut server:Server, senders:&mut Senders)->task::JoinHandle<()>{
+        let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
+        let weak_ttx:WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
+
+        tokio::spawn(async move{
+            loop{
+                match server.run_service(&weak_db_tx, &weak_ttx).await{
+                    Ok(true) => {
+                        println!("Shutting down network server...");
+                        break
+                    },
+                    Ok(false) => (),
+                    Err(e) => {
+                        eprint!("{e}");
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
     pub fn start_periodic_persistence_channel(senders:&mut Senders) -> task::JoinHandle<()>{
         //initialize automatic persistence
         println!("Initializing automatic persistence...");
@@ -161,17 +197,18 @@ impl TaskManager{
         let (arch_io_tx, arch_io_rx) = mpsc::unbounded_channel::<ArchEvent>();
         let (db_tx, db_rx) = mpsc::unbounded_channel::<DBEvent>();
         let (task_tx, task_rx) = mpsc::unbounded_channel::<TaskEvent>();
+        let (net_tx, net_rx) = mpsc::unbounded_channel::<ServerEvent>();
 
-        let mut senders:Senders = Senders { user_input_tx, db_tx, arch_io_tx, tx: task_tx };
+        let mut senders:Senders = Senders { user_input_tx, db_tx, arch_io_tx, net_tx, tx: task_tx };
         let receivers: Receivers = Receivers { user_input_rx, db_rx, arch_io_rx, rx: task_rx };
-        let components: Components = Components::new(&mut senders).await;
+        let components: Components = Components::new(&mut senders, net_rx).await;
 
         TaskManager {senders: Some(senders), receivers: Some(receivers), components: Some(components)}
     }
 
     pub async fn start_services(&mut self){
         let Receivers { user_input_rx, db_rx, arch_io_rx, rx } = self.receivers.take().unwrap();
-        let Components { user_input, db, arch_io } = self.components.take().unwrap();
+        let Components { user_input, db, arch_io, server } = self.components.take().unwrap();
         match arch_io.set_app_lifecycle(false).await{
             Ok(()) => (),
             Err(e) => {eprintln!("{e}");}
@@ -180,9 +217,12 @@ impl TaskManager{
         let arch_handle:JoinHandle<()> = Spawner::start_arch_channel(arch_io, &mut self.senders.as_mut().unwrap(), arch_io_rx);
         let db_handle:JoinHandle<()> = Spawner::start_db_channel(db, &mut self.senders.as_mut().unwrap(), db_rx);
         let user_input_handle:JoinHandle<()> = Spawner::start_user_input_channel(user_input, &mut self.senders.as_mut().unwrap(), user_input_rx);
+        let network_server_handle:JoinHandle<()> = Spawner::start_server_channel(server, &mut self.senders.as_mut().unwrap());
         let task_handle:JoinHandle<()> = self.start_task_channel(rx);
 
-        let (task_res, arch_res, db_res, user_res) = join!(task_handle, arch_handle, db_handle, user_input_handle);
+        // let network_abort_handle = network_server_handle.abort_handle();
+
+        let (task_res, arch_res, db_res, user_res, network_server_res) = join!(task_handle, arch_handle, db_handle, user_input_handle, network_server_handle);
         if let Err(e) = task_res{
             eprintln!("{e}");
         }
@@ -195,6 +235,19 @@ impl TaskManager{
         if let Err(e) = user_res{
             eprintln!("{e}");
         }
+        if let Err(e) = network_server_res{
+            eprintln!("{e}");
+        }
+
+        // select! {
+        //     (task_res, arch_res, db_res, user_res) = async {join!(task_handle, arch_handle, db_handle, user_input_handle)} => {
+        //         println!("Aborting network task");
+        //         network_abort_handle.abort();
+        //     }
+        //     _ = network_server_handle => {
+
+        //     }
+        // }
     }
 
     fn start_task_channel(&mut self, mut rx: UnboundedReceiver<TaskEvent>) -> task::JoinHandle<()>{

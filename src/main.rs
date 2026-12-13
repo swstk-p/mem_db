@@ -6,11 +6,13 @@ mod archive_io;
 mod user_input;
 mod task_manager;
 mod automatic_persistence;
+mod server;
 
 use mem::{DBEvent};
 use command::{Command, CommandTypes};
 use archive_io::{ArchEvent};
 use task_manager::{TaskManager, TaskEvent};
+use server::{Server};
 
 #[tokio::main(flavor="current_thread")]
 async fn main(){
