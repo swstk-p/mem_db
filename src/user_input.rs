@@ -1,9 +1,7 @@
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use std::{thread::{self, JoinHandle}, io::stdin};
-use crate::{DBEvent, Command, TaskEvent};
+use crate::{DBEvent, TaskEvent};
 
 pub enum UserInputEvent{
-    Input(String),
     WriteAndShutdown
 }
 
@@ -11,18 +9,13 @@ pub struct UserInput{
 }
 
 impl UserInput{
-    pub fn new(thread_tx:WeakUnboundedSender<UserInputEvent>, ctrlc_tx:WeakUnboundedSender<UserInputEvent>)->Self{
+    pub fn new(ctrlc_tx:WeakUnboundedSender<UserInputEvent>)->Self{
         let user_input = UserInput{};
         user_input.setup_ctrl_c_handler(ctrlc_tx);
-        user_input.create_input_io_thread(thread_tx);
         user_input
     }
 
-    pub async fn run_service(&self, e:UserInputEvent, db_tx: &WeakUnboundedSender<DBEvent>, ttx: &WeakUnboundedSender<TaskEvent>){
-        let t: UnboundedSender<DBEvent> = match db_tx.upgrade(){
-            Some(a) => a,
-            None => return
-        };
+    pub async fn run_service(&self, e:UserInputEvent, ttx: &WeakUnboundedSender<TaskEvent>){
         let tx: UnboundedSender<TaskEvent> = match ttx.upgrade(){
             Some(x) => x,
             None => return
@@ -35,9 +28,6 @@ impl UserInput{
                     // handle closing stdin thread here
                     // break;
                 }
-            },
-            UserInputEvent::Input(input) => {
-                self.build_and_exec_command(input, &t);
             }
         }
     }
@@ -56,38 +46,5 @@ impl UserInput{
             Ok(_b) => (),
             Err(e) => eprintln!("Unable to listen to CTRL+C due to error: {e}.\t Use EXIT command to terminate.")
         };
-    }
-
-    fn build_and_exec_command(&self, input:String, tx:&UnboundedSender<DBEvent>){
-        // waits for input and stores in Vec
-        let input_recv:String = input;
-        let args:Vec<&str> = input_recv.trim().split(" ").collect();
-        // builds and executes command
-        let cmd:Command = Command::new(&args);
-        if let Err(e) = tx.send(DBEvent::Exec(cmd)){
-            eprintln!("{e}");
-        }
-    }
-
-    fn create_input_io_thread(&self, tx:WeakUnboundedSender<UserInputEvent>) -> JoinHandle<()>{
-        thread::spawn(move || {
-            loop{
-                // performs blocking IO and sends input to main thread via thread channel
-                let mut input:String = String::new();
-                match stdin().read_line(&mut input){
-                    Ok(_i) => (),
-                    Err(_) => continue
-                };
-                match tx.upgrade() {
-                    Some(t) => {
-                        match t.send(UserInputEvent::Input(input)){
-                            Ok(a) => a,
-                            Err(e) => eprintln!("Unable to read input command due to error: {e}.")
-                        };
-                    },
-                    None => break
-                }
-            }
-        })
     }
 }

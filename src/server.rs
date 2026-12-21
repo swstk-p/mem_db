@@ -1,8 +1,13 @@
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, select, sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle, JoinSet}};
-use std::{env, fmt::format};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, select, sync::{mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, oneshot}, task::{JoinSet}};
+use std::{env};
 
+use crate::{DBEvent, Command};
 
-use crate::{DBEvent, TaskEvent};
+pub enum ProcessRes{
+    Res{msg: String},
+    Err{msg: String},
+    ClientExit
+}
 
 pub enum ServerEvent{
     Shutdown
@@ -30,22 +35,14 @@ impl Server{
         Ok(Server{addr_with_port, listener, rx, join_set})
     }
 
-    pub async fn run_service(&mut self, db_tx: &WeakUnboundedSender<DBEvent>, ttx: &WeakUnboundedSender<TaskEvent>)->Result<bool, String>{
-        let t: UnboundedSender<DBEvent> = match db_tx.upgrade(){
-            Some(a) => a,
-            None => return Err(format!("Shutting down network due to DB unavailablity"))
-        };
-        let tx: UnboundedSender<TaskEvent> = match ttx.upgrade(){
-            Some(x) => x,
-            None => return Err(format!("Shutting down network due to Task manager unavailablity"))
-        };
+    pub async fn run_service(&mut self, db_tx: &WeakUnboundedSender<DBEvent>)->Result<bool, String>{
         select! {
             res = async {self.listener.accept().await} => {
                 match res {
                     Ok(a) => {
                         let (socket, addr) = a;
                         println!("Connected from {addr}");
-                        self.process_request(socket);
+                        self.process_request(socket, db_tx);
                     },
                     Err(e) => return Err(format!("Unable to accept new connections due to error: {e}."))
                 }
@@ -54,7 +51,7 @@ impl Server{
                 match shut{
                     Some(ServerEvent::Shutdown) | None => {
                         self.join_set.abort_all();
-                        while let Some(a) = self.join_set.join_next().await{
+                        while let Some(_a) = self.join_set.join_next().await{
                             ()
                         };
                         return Ok(true)
@@ -72,23 +69,166 @@ impl Server{
         Ok(false)
     }
 
-    fn process_request(&mut self, mut socket:TcpStream){
+    fn process_request(&mut self, mut socket:TcpStream, db_tx: &WeakUnboundedSender<DBEvent>)->Result<(), String>{
+        let d_tx:WeakUnboundedSender<DBEvent> = db_tx.clone();
+        
         self.join_set.spawn(async move{
             let mut buf = vec![0u8; 1024];
+            let mut acc_buf:Vec<u8> = vec![];
             loop{
                 match socket.read(&mut buf).await {
                     Ok(0) => {
-                        return
-                    },
-                    Ok(n) => {
-                        match socket.write_all(&buf[..n]).await{
-                            Ok(a) => (),
-                            Err(_e) => return
+                        if acc_buf.len()>0{
+                            match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, true).await{
+                                Ok(shutdown) => {
+                                    if shutdown{
+                                        break;
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("{e}");
+                                    return
+                                }
+                            };
                         }
+                        break;
+                    }
+                    Ok(n) => {
+                        acc_buf.extend_from_slice(&buf[0..n]);
+                        match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, false).await{
+                            Ok(shutdown) => {
+                                if shutdown{
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return
+                            }
+                        };
                     },
                     Err(_) => return
                 }
             }
         });
+        Ok(())
+    }
+
+    async fn extract_and_fire_commands(buf: &mut Vec<u8>, db_tx: &WeakUnboundedSender<DBEvent>, socket: &mut TcpStream, eof_extraction:bool)->Result<bool, String>{
+        let tx:UnboundedSender<DBEvent> = match db_tx.upgrade(){
+            Some(a) => a,
+            None => return Err(format!("Shutting down network due to DB unavailablity"))
+        };
+
+        while let Some(a) = buf.iter().position(|&x| x==b'\n'){
+            let (con_tx, con_rx) = oneshot::channel::<ProcessRes>();
+            let s_command:String = match String::from_utf8(buf.drain(0..=a).collect()){
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("Invalid format of input from client: {e}");
+                    continue;
+                }
+            };
+            let args:Vec<&str> = s_command.trim().split_whitespace().collect();
+            // builds and executes command
+            let cmd:Command = Command::new(&args);
+            if let Err(e) = tx.send(DBEvent::NetExec{cmd, con_tx}){
+                eprintln!("{e}");
+                return Ok(true);
+            } else {
+                let mut write_buf:Vec<u8> = vec![];
+                match con_rx.await{
+                    Ok(ProcessRes::Res { msg }) => {
+                        write_buf.append(&mut format!("{msg}\n").into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    },
+                    Ok(ProcessRes::Err { msg }) => {
+                        write_buf.append(&mut format!("{msg}\n").into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    },
+                    Ok(ProcessRes::ClientExit) => {
+                        return Ok(true)
+                    },
+                    Err(e) => {
+                        write_buf.append(&mut format!("{}\n", e.to_string()).into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    }
+                };
+            }
+        };
+
+        if eof_extraction && buf.len() > 0{
+            let (con_tx, con_rx) = oneshot::channel::<ProcessRes>();
+            let s_command:String = match String::from_utf8(buf.drain(0..).collect()){
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("Invalid format of input from client: {e}");
+                    return Ok(false);
+                }
+            };
+            let args:Vec<&str> = s_command.trim().split_whitespace().collect();
+            // builds and executes command
+            let cmd:Command = Command::new(&args);
+            if let Err(e) = tx.send(DBEvent::NetExec{cmd, con_tx}){
+                eprintln!("{e}");
+                return Ok(true);
+            } else {
+                let mut write_buf:Vec<u8> = vec![];
+                match con_rx.await{
+                    Ok(ProcessRes::Res { msg }) => {
+                        write_buf.append(&mut format!("{msg}\n").into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    },
+                    Ok(ProcessRes::Err { msg }) => {
+                        write_buf.append(&mut format!("{msg}\n").into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    },
+                    Ok(ProcessRes::ClientExit) => {
+                        return Ok(true)
+                    },
+                    Err(e) => {
+                        write_buf.append(&mut format!("{}\n", e.to_string()).into_bytes());
+                        match socket.write_all(&write_buf).await{
+                            Ok(_n) => (),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Ok(true);
+                            }
+                        }
+                    }
+                };
+            }
+        };
+        Ok(false)
     }
 }

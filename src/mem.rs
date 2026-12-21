@@ -1,7 +1,7 @@
 use std::{collections::HashMap, eprintln};
 use serde::{Serialize, Deserialize};
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use crate::{Command, CommandTypes, ArchEvent, TaskEvent};
+use tokio::sync::{mpsc::{UnboundedSender, WeakUnboundedSender}, oneshot};
+use crate::{ArchEvent, Command, CommandTypes, TaskEvent, server::ProcessRes};
 
 pub enum WriteFor{
     Shutdown,
@@ -28,6 +28,7 @@ pub enum DBError{
 
 pub enum DBEvent{
     Exec(Command),
+    NetExec{cmd: Command, con_tx: oneshot::Sender<ProcessRes>},
     WriteRes{purpose: WriteFor},
     ReadRes{result:HashMap<String, String>, purpose: ReadFor},
     ExtWriteReq{purpose: WriteFor}
@@ -54,7 +55,7 @@ impl Mem{
     }
 
     // Returns Ok(&str) intended for print for now
-    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>, ttx:&UnboundedSender<TaskEvent>)->Result<&str, DBError>{
+    fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>)->Result<&str, DBError>{
         // matches command type to determine execution
         match cmd.command {
             CommandTypes::NONE => Err(DBError::None{msg: String::from("Invalid command. Please try again.")}),
@@ -88,12 +89,13 @@ impl Mem{
                 }
             },
             CommandTypes::EXIT => {
-                if let Err(e) = ttx.send(TaskEvent::BeginShutdown){
-                    Err(DBError::Send{msg: format!("Unable to request exit due to error: {e}")})
-                }
-                else{
-                    Ok("Requesting Shutdown")
-                }
+                // if let Err(e) = ttx.send(TaskEvent::BeginShutdown){
+                //     Err(DBError::Send{msg: format!("Unable to request exit due to error: {e}")})
+                // }
+                // else{
+                //     Ok("Requesting Shutdown")
+                // }
+                Ok("")
             }
         }
     }
@@ -102,7 +104,7 @@ impl Mem{
         if self.key_exists(&key){
             Ok(self.map.get(&key).unwrap())
         } else {
-            Err(DBError::Get { msg: String::from("Key doesn't exist") })
+            Err(DBError::Get { msg: String::from("ERR: Key doesn't exist") })
         }
     }
 
@@ -116,13 +118,13 @@ impl Mem{
             self.map.remove(&key);
             Ok(())
         } else {
-            Err(DBError::Del { msg: String::from("Key doesn't exist") })
+            Err(DBError::Del { msg: String::from("ERR: Key doesn't exist") })
         }
     }
 
     fn req_arch_load(&self, tx: &UnboundedSender<ArchEvent>, purpose: ReadFor) -> Result<(), DBError>{
         if let Err(e) = tx.send(ArchEvent::ReadReq{purpose}){
-            Err(DBError::Send{msg: format!("Umable to request load from snapshot due to error: {e}")})
+            Err(DBError::Send{msg: format!("ERR: Umable to request load from snapshot due to error: {e}")})
         } else {
             Ok(())
         }
@@ -130,7 +132,7 @@ impl Mem{
 
     fn req_arch_write(&self, tx: &UnboundedSender<ArchEvent>, purpose:WriteFor) -> Result<(), DBError>{
         if let Err(e) = tx.send(ArchEvent::WriteReq{msg:self.map.clone(), purpose}){
-            Err(DBError::Send { msg: e.to_string() })
+            Err(DBError::Send { msg: format!("ERR: {e}") })
         } else {
             Ok(())
         }
@@ -150,7 +152,7 @@ impl Mem{
         match purpose{
             ReadFor::InitialLoad => {
                 if let Err(e) = ttx.send(TaskEvent::InitialLoadComplete){
-                    return Err(DBError::Send { msg: e.to_string() })
+                    return Err(DBError::Send { msg: format!("ERR: {e}") })
                 } else {
                     Ok(())
                 }
@@ -163,7 +165,7 @@ impl Mem{
         match purpose {
             WriteFor::Shutdown => {
                 if let Err(e) =  tx.send(TaskEvent::SafeShutdown){
-                    Err(DBError::Send { msg: e.to_string() })
+                    Err(DBError::Send { msg: format!("ERR: {e}") })
                 } else {
                     Ok(())
                 }
@@ -188,7 +190,7 @@ impl Mem{
         };
         match e{
                 DBEvent::Exec(cmd) => {
-                    match self.exec(cmd, &ar_t, &tsk){
+                    match self.exec(cmd, &ar_t){
                         Ok(msg) => {
                             println!("{msg}");
                         },
@@ -211,6 +213,37 @@ impl Mem{
                         },
                         Err(DBError::Send { msg }) => {
                             eprintln!("Send Error: {msg}");
+                        }
+                    }
+                },
+                DBEvent::NetExec{cmd, con_tx} => {
+                    match self.exec(cmd, &ar_t){
+                        Ok(msg) => {
+                            if msg.len()>0{
+                                con_tx.send(ProcessRes::Res { msg: format!("OK: {msg}") });
+                            } else {
+                                con_tx.send(ProcessRes::ClientExit);
+                            }
+                        },
+                        Err(DBError::Get { msg }) => {
+                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                        },
+                        // Err(DBError::Set { msg }) => {eprintln!("Set Error: {msg}")},
+                        Err(DBError::Del { msg }) => {
+                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                        },
+                        // Err(DBError::Load { msg }) => {eprintln!("Load {msg}")},
+                        // Err(DBError::Exit { msg }) => {eprintln!("Exit Error: {msg}")},
+                        // Err(DBError::Save { msg }) => {eprintln!("Save Error: {msg}")},
+                        Err(DBError::None { msg }) => {
+                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                        },
+                        // retry here
+                        Err(DBError::Serialize { msg }) => {
+                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                        },
+                        Err(DBError::Send { msg }) => {
+                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
                         }
                     }
                 },

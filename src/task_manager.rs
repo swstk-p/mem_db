@@ -1,4 +1,4 @@
-use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join, select};
+use tokio::{sync::mpsc::{self, UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, task::{self, JoinHandle}, join};
 use tokio_stream::{StreamExt, wrappers::IntervalStream};
 
 use crate::{archive_io::{ArchEvent, ArchiveIO}, automatic_persistence::AutomaticPersistence, mem::{DBEvent, Mem, WriteFor}, task_manager::TaskEvent::{BeginShutdown, PeriodicSnapshot, SafeShutdown}, user_input::{UserInput, UserInputEvent}, server::{Server, ServerEvent}};
@@ -58,7 +58,7 @@ impl Components{
 
         //initialize user_input
         println!("Initializing user input...");
-        let user_input:UserInput = UserInput::new(s.user_input_tx.downgrade(), s.user_input_tx.downgrade());
+        let user_input:UserInput = UserInput::new(s.user_input_tx.downgrade());
 
         //initialize network server
         println!("Initializing network server...");
@@ -143,23 +143,21 @@ impl Spawner{
     }
 
     pub fn start_user_input_channel(user_input:UserInput, senders:&mut Senders, mut rx: UnboundedReceiver<UserInputEvent>) -> task::JoinHandle<()>{
-        let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
         let weak_ttx:WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
 
         tokio::spawn(async move{
             while let Some(e) = rx.recv().await{
-                user_input.run_service(e, &weak_db_tx, &weak_ttx).await;
+                user_input.run_service(e, &weak_ttx).await;
             }
         })
     }
 
     pub fn start_server_channel(mut server:Server, senders:&mut Senders)->task::JoinHandle<()>{
         let weak_db_tx:WeakUnboundedSender<DBEvent> = senders.db_tx.downgrade();
-        let weak_ttx:WeakUnboundedSender<TaskEvent> = senders.tx.downgrade();
 
         tokio::spawn(async move{
             loop{
-                match server.run_service(&weak_db_tx, &weak_ttx).await{
+                match server.run_service(&weak_db_tx).await{
                     Ok(true) => {
                         println!("Shutting down network server...");
                         break
