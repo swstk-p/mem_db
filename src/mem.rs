@@ -22,12 +22,11 @@ pub enum DBError{
     // Save{msg:String},
     // Load{msg:String},
     // Exit{msg:String},
-    Serialize{msg:String},
+    // Serialize{msg:String},
     Send{msg:String}
 }
 
 pub enum DBEvent{
-    Exec(Command),
     NetExec{cmd: Command, con_tx: oneshot::Sender<ProcessRes>},
     WriteRes{purpose: WriteFor},
     ReadRes{result:HashMap<String, String>, purpose: ReadFor},
@@ -58,7 +57,7 @@ impl Mem{
     fn exec(&mut self, cmd:Command, ar_tx: &UnboundedSender<ArchEvent>)->Result<&str, DBError>{
         // matches command type to determine execution
         match cmd.command {
-            CommandTypes::NONE => Err(DBError::None{msg: String::from("Invalid command. Please try again.")}),
+            CommandTypes::NONE => Err(DBError::None{msg: String::from("ERR: Invalid command. Please try again.")}),
             CommandTypes::GET{key} => {
                 self.exec_get(key)
             },
@@ -189,61 +188,34 @@ impl Mem{
             None => return
         };
         match e{
-                DBEvent::Exec(cmd) => {
-                    match self.exec(cmd, &ar_t){
-                        Ok(msg) => {
-                            println!("{msg}");
-                        },
-                        Err(DBError::Get { msg }) => {
-                            eprintln!("Get Error: {msg}");
-                        },
-                        // Err(DBError::Set { msg }) => {eprintln!("Set Error: {msg}")},
-                        Err(DBError::Del { msg }) => {
-                            eprintln!("Del Error: {msg}");
-                        },
-                        // Err(DBError::Load { msg }) => {eprintln!("Load {msg}")},
-                        // Err(DBError::Exit { msg }) => {eprintln!("Exit Error: {msg}")},
-                        // Err(DBError::Save { msg }) => {eprintln!("Save Error: {msg}")},
-                        Err(DBError::None { msg }) => {
-                            eprintln!("None Error: {msg}");
-                        },
-                        // retry here
-                        Err(DBError::Serialize { msg }) => {
-                            eprintln!("Serialize Error: {msg}");
-                        },
-                        Err(DBError::Send { msg }) => {
-                            eprintln!("Send Error: {msg}");
-                        }
-                    }
-                },
                 DBEvent::NetExec{cmd, con_tx} => {
                     match self.exec(cmd, &ar_t){
                         Ok(msg) => {
                             if msg.len()>0{
-                                con_tx.send(ProcessRes::Res { msg: format!("OK: {msg}") });
+                                let _ = con_tx.send(ProcessRes::Res { msg: format!("OK: {msg}") });
                             } else {
-                                con_tx.send(ProcessRes::ClientExit);
+                                let _ = con_tx.send(ProcessRes::ClientExit);
                             }
                         },
                         Err(DBError::Get { msg }) => {
-                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                            let _ = con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
                         },
                         // Err(DBError::Set { msg }) => {eprintln!("Set Error: {msg}")},
                         Err(DBError::Del { msg }) => {
-                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                            let _ = con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
                         },
                         // Err(DBError::Load { msg }) => {eprintln!("Load {msg}")},
                         // Err(DBError::Exit { msg }) => {eprintln!("Exit Error: {msg}")},
                         // Err(DBError::Save { msg }) => {eprintln!("Save Error: {msg}")},
                         Err(DBError::None { msg }) => {
-                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                            let _ = con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
                         },
                         // retry here
-                        Err(DBError::Serialize { msg }) => {
-                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
-                        },
+                        // Err(DBError::Serialize { msg }) => {
+                        //     con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                        // },
                         Err(DBError::Send { msg }) => {
-                            con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
+                            let _ = con_tx.send(ProcessRes::Err { msg: format!("{msg}") });
                         }
                     }
                 },
@@ -257,7 +229,7 @@ impl Mem{
                 DBEvent::ReadRes{result:s, purpose} => {
                     match self.load_into_mem(s, purpose, &tsk){
                         // retry here
-                        Err(DBError::Serialize { msg }) => {
+                        Err(DBError::Send { msg }) => {
                             eprintln!("Send Error: {msg}");
                         }
                     _ => ()

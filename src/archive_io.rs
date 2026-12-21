@@ -37,8 +37,8 @@ struct VersionMetadata{
 pub struct ArchiveIO{
     sn_readers: Vec<FileHandler>,
     sn_writers: Vec<FileHandler>,
-    aof_readers:Vec<FileHandler>,
-    aof_writers:Vec<FileHandler>,
+    // aof_readers:Vec<FileHandler>,
+    // aof_writers:Vec<FileHandler>,
     app_time_reader:FileHandler,
     app_time_writer:FileHandler,
     sn_version_reader:FileHandler,
@@ -67,16 +67,16 @@ impl ArchiveIO{
             sn_readers.push(reader);
         }
         // aof writers and readers
-        let dir:String = env::var("aof_dir").unwrap_or_else(|_| String::from("archive/aof/"));
-        let mut aof_readers:Vec<FileHandler> = Vec::new();
-        let mut aof_writers:Vec<FileHandler> = Vec::new();
-        for i in 0..max_slots{
-            let name:String = format!("{predir}00{index}.json", predir=dir, index=i);
-            let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
-            let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
-            aof_writers.push(writer);
-            aof_readers.push(reader);
-        }
+        // let dir:String = env::var("aof_dir").unwrap_or_else(|_| String::from("archive/aof/"));
+        // let mut aof_readers:Vec<FileHandler> = Vec::new();
+        // let mut aof_writers:Vec<FileHandler> = Vec::new();
+        // for i in 0..max_slots{
+        //     let name:String = format!("{predir}00{index}.json", predir=dir, index=i);
+        //     let writer:FileHandler = FileHandler::new(&name, true, false, true, true);
+        //     let reader:FileHandler = FileHandler::new(&name, false, true, false, false);
+        //     aof_writers.push(writer);
+        //     aof_readers.push(reader);
+        // }
         // remaining file handlers
         let path:String = env::var("runtime_info_path").unwrap_or_else(|_| String::from("archive/metadata/runtime_info.json"));
         let app_time_reader:FileHandler = FileHandler::new(&path, false, true, false, false);
@@ -85,7 +85,9 @@ impl ArchiveIO{
         let sn_version_writer:FileHandler = FileHandler::new(&path, true, false, true, true);
         let sn_version_reader:FileHandler = FileHandler::new(&path, false, true, false, false);
 
-        let mut a = ArchiveIO{sn_readers, sn_writers, aof_readers, aof_writers, app_time_reader, app_time_writer, sn_version_reader, sn_version_writer, max_slots, current_index:0};
+        // let mut a = ArchiveIO{sn_readers, sn_writers, aof_readers, aof_writers, app_time_reader, app_time_writer, sn_version_reader, sn_version_writer, max_slots, current_index:0};
+        let mut a = ArchiveIO{sn_readers, sn_writers, app_time_reader, app_time_writer, sn_version_reader, sn_version_writer, max_slots, current_index:0};
+
         a.calculate_latest_index(true).await;
         a
     }

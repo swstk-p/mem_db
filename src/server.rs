@@ -1,6 +1,6 @@
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, select, sync::{mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender}, oneshot}, task::{JoinSet}};
 use std::{env};
-
+use core::net::SocketAddr;
 use crate::{DBEvent, Command};
 
 pub enum ProcessRes{
@@ -14,7 +14,6 @@ pub enum ServerEvent{
 }
 
 pub struct Server{
-    addr_with_port:String,
     listener: TcpListener,
     rx: UnboundedReceiver<ServerEvent>,
     join_set: JoinSet<()>
@@ -32,7 +31,7 @@ impl Server{
 
         let join_set:JoinSet<()> = JoinSet::new();
         println!("Listening on {addr_with_port}...");
-        Ok(Server{addr_with_port, listener, rx, join_set})
+        Ok(Server{listener, rx, join_set})
     }
 
     pub async fn run_service(&mut self, db_tx: &WeakUnboundedSender<DBEvent>)->Result<bool, String>{
@@ -41,8 +40,8 @@ impl Server{
                 match res {
                     Ok(a) => {
                         let (socket, addr) = a;
-                        println!("Connected from {addr}");
-                        self.process_request(socket, db_tx);
+                        println!("Connected: {addr}");
+                        let _ = self.process_request(socket, addr, db_tx);
                     },
                     Err(e) => return Err(format!("Unable to accept new connections due to error: {e}."))
                 }
@@ -69,7 +68,7 @@ impl Server{
         Ok(false)
     }
 
-    fn process_request(&mut self, mut socket:TcpStream, db_tx: &WeakUnboundedSender<DBEvent>)->Result<(), String>{
+    fn process_request(&mut self, mut socket:TcpStream, addr:SocketAddr, db_tx: &WeakUnboundedSender<DBEvent>)->Result<(), String>{
         let d_tx:WeakUnboundedSender<DBEvent> = db_tx.clone();
         
         self.join_set.spawn(async move{
@@ -79,9 +78,10 @@ impl Server{
                 match socket.read(&mut buf).await {
                     Ok(0) => {
                         if acc_buf.len()>0{
-                            match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, true).await{
+                            match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, addr, true).await{
                                 Ok(shutdown) => {
                                     if shutdown{
+                                        println!("Connection termination requested: {addr}");
                                         break;
                                     }
                                 },
@@ -95,9 +95,10 @@ impl Server{
                     }
                     Ok(n) => {
                         acc_buf.extend_from_slice(&buf[0..n]);
-                        match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, false).await{
+                        match Self::extract_and_fire_commands(&mut acc_buf, &d_tx, &mut socket, addr, false).await{
                             Ok(shutdown) => {
                                 if shutdown{
+                                    println!("Connection termination requested: {addr}");
                                     break;
                                 }
                             },
@@ -107,14 +108,18 @@ impl Server{
                             }
                         };
                     },
-                    Err(_) => return
+                    Err(_) => {
+                        println!("Connection lost: {addr}");
+                        return
+                    }
                 }
             }
+            println!("Connection terminated: {addr}");
         });
         Ok(())
     }
 
-    async fn extract_and_fire_commands(buf: &mut Vec<u8>, db_tx: &WeakUnboundedSender<DBEvent>, socket: &mut TcpStream, eof_extraction:bool)->Result<bool, String>{
+    async fn extract_and_fire_commands(buf: &mut Vec<u8>, db_tx: &WeakUnboundedSender<DBEvent>, socket: &mut TcpStream, addr:SocketAddr, eof_extraction:bool)->Result<bool, String>{
         let tx:UnboundedSender<DBEvent> = match db_tx.upgrade(){
             Some(a) => a,
             None => return Err(format!("Shutting down network due to DB unavailablity"))
@@ -129,6 +134,7 @@ impl Server{
                     continue;
                 }
             };
+            println!("Input from {addr}: {s_command}");
             let args:Vec<&str> = s_command.trim().split_whitespace().collect();
             // builds and executes command
             let cmd:Command = Command::new(&args);

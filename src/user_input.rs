@@ -1,5 +1,5 @@
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
-use crate::{DBEvent, TaskEvent};
+use crate::{TaskEvent};
 
 pub enum UserInputEvent{
     WriteAndShutdown
