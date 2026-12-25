@@ -1,4 +1,4 @@
-# Key-Value Database
+# Asynchronous In-Memory Key-Value Database
 
 An asynchronous TCP-based key-value database implemented in Rust.
 
@@ -18,6 +18,12 @@ Its primary functional components are:
 These services are initialized and coordinated through a separate application management layer.
 
 > Developed as an individual systems programming project.
+
+## Demo
+
+A brief demo of the core functionalities of the Asynchronous In-Memory Key-Value Database: key-value operations, concurrent client connections, snapshot-based persistence and database recovery.
+
+[![Watch the demo](assets/demo_thumbnail.png)](https://youtu.be/dqj1yyD7lcg)
 
 ## Features
 
